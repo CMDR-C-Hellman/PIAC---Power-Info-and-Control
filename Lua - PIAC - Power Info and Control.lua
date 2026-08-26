@@ -387,6 +387,12 @@ function U.write_force_state(address, state)
     else write(address, 0) end
 end
 
+local function report_error(context, err)
+    local message = context .. ": " .. tostring(err)
+    print("[PIAC] ERROR | " .. message)
+    return nil, message
+end
+
 -- ==================== INITIALIZATION ====================
 
 local function initialize_settings()
@@ -686,7 +692,12 @@ end
 
 local function device_list_safe()
     local ok, devices = pcall(device_list)
-    if not ok or type(devices) ~= "table" then return {} end
+    if not ok then
+        return report_error("Device discovery failed", devices)
+    end
+    if type(devices) ~= "table" then
+        return report_error("Device discovery failed", "expected table, got " .. type(devices))
+    end
     return devices
 end
 
@@ -822,13 +833,29 @@ local function piac_write_selected_device(index, candidates, mem_prefab, mem_nam
     if index == 0 then
         write(mem_prefab, 0)
         if mem_namehash ~= nil then write(mem_namehash, 0) end
-        return
+        return true
     end
     local picked = candidates[index]
-    if picked ~= nil then
-        write(mem_prefab, tonumber(picked.prefab_hash) or 0)
-        if mem_namehash ~= nil then write(mem_namehash, tonumber(picked.name_hash) or 0) end
+    if picked == nil then
+        return report_error("Device selection failed", "invalid option index " .. tostring(index))
     end
+
+    local prefab_hash = tonumber(picked.prefab_hash)
+    if prefab_hash == nil or prefab_hash == 0 then
+        return report_error("Device selection failed", "selected device has no prefab hash")
+    end
+
+    local name_hash = nil
+    if mem_namehash ~= nil then
+        name_hash = tonumber(picked.name_hash)
+        if name_hash == nil or name_hash == 0 then
+            return report_error("Device selection failed", "selected device has no name hash")
+        end
+    end
+
+    write(mem_prefab, prefab_hash)
+    if mem_namehash ~= nil then write(mem_namehash, name_hash) end
+    return true
 end
 
 local piac_dropdown_defs = {
@@ -843,14 +870,27 @@ local piac_dropdown_defs = {
 }
 
 local function populate_piac_dropdown_cache()
-    local devs = device_list_safe()
+    local devs, discovery_error = device_list_safe()
     cached_piac_dropdowns = {}
+    if devs == nil then
+        for _, def in ipairs(piac_dropdown_defs) do
+            cached_piac_dropdowns[def.key] = {
+                opts = { "Select", "Device scan failed" },
+                candidates = {},
+                selected = 0,
+            }
+            settings_dropdown_selected[def.key] = 0
+        end
+        return nil, discovery_error
+    end
+
     for _, def in ipairs(piac_dropdown_defs) do
         local opts, cands = build_piac_device_options(devs, def.filter)
         local sel = piac_selected_index_from_saved(cands, def.mem_prefab, def.mem_namehash)
         cached_piac_dropdowns[def.key] = { opts = opts, candidates = cands, selected = sel }
         settings_dropdown_selected[def.key] = sel
     end
+    return true
 end
 
 -- ==================== RENDER HELPERS ====================
@@ -1702,21 +1742,47 @@ function serialize()
     local gasStr   = gasForceState   == true and "on" or gasForceState   == false and "off" or "auto"
     local state    = { view = view, solid = solidStr, gas = gasStr }
     local ok, json = pcall(util.json.encode, state)
-    if not ok then return nil end
+    if not ok then
+        return report_error("State serialization failed", json)
+    end
+    if type(json) ~= "string" then
+        return report_error("State serialization failed", "expected string, got " .. type(json))
+    end
     return json
 end
 
 function deserialize(blob)
-    if type(blob) ~= "string" or blob == "" then return end
+    if blob == nil or blob == "" then return true end
+    if type(blob) ~= "string" then
+        return report_error("State deserialization failed", "expected string, got " .. type(blob))
+    end
+
     local ok, decoded = pcall(util.json.decode, blob)
-    if not ok or type(decoded) ~= "table" then return end
-    if type(decoded.view) == "string" then view = decoded.view end
-    if decoded.solid == "on"  then solidForceState = true
+    if not ok then
+        return report_error("State deserialization failed", decoded)
+    end
+    if type(decoded) ~= "table" then
+        return report_error("State deserialization failed", "expected table, got " .. type(decoded))
+    end
+
+    if type(decoded.view) ~= "string" or surfaces[decoded.view] == nil then
+        return report_error("State deserialization failed", "invalid view " .. tostring(decoded.view))
+    end
+    if decoded.solid ~= "on" and decoded.solid ~= "off" and decoded.solid ~= "auto" then
+        return report_error("State deserialization failed", "invalid solid state " .. tostring(decoded.solid))
+    end
+    if decoded.gas ~= "on" and decoded.gas ~= "off" and decoded.gas ~= "auto" then
+        return report_error("State deserialization failed", "invalid gas state " .. tostring(decoded.gas))
+    end
+
+    view = decoded.view
+    if decoded.solid == "on" then solidForceState = true
     elseif decoded.solid == "off" then solidForceState = false
     else solidForceState = nil end
-    if decoded.gas == "on"  then gasForceState = true
+    if decoded.gas == "on" then gasForceState = true
     elseif decoded.gas == "off" then gasForceState = false
     else gasForceState = nil end
+    return true
 end
 
 -- ==================== BOOT ====================
