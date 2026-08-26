@@ -319,8 +319,12 @@ local function fmt_energy(joules)
 end
 
 local function push_history(buf, val)
-    table.remove(buf, 1)
-    buf[#buf + 1] = val
+    local v = tonumber(val) or 0
+    if v ~= v then v = 0 end
+    buf[#buf + 1] = v
+    while #buf > HISTORY_LEN do
+        table.remove(buf, 1)
+    end
 end
 
 local function reset_handles()
@@ -438,7 +442,11 @@ local function read_wind()
         windPower    = sumPower
         windCount    = math.floor((sumPower / avgPower) + 0.5)
         windMaxpower = windCount * windMaxPowerPerTurbine
-        push_history(windHistory, math.min(100, (windPower / windMaxpower) * 100))
+        local pct = 0
+        if windMaxpower > 0 then
+            pct = math.min(100, math.max(0, (windPower / windMaxpower) * 100))
+        end
+        push_history(windHistory, pct)
     else
         windPower    = 0
         windCount    = 0
@@ -526,7 +534,7 @@ local function read_solid_generators()
     solidCount   = total
     solidOnCount = onCount
     solidPower   = pwr
-    push_history(solidHistory, math.min(historyChartMax, solidPower / 1000))
+    push_history(solidHistory, math.min(historyChartMax, math.max(0, solidPower / 1000)))
 end
 
 local function read_gas_generators()
@@ -564,7 +572,7 @@ local function read_gas_generators()
     gasOnCount = onCount
     gasPower   = pwr
     gasPct     = gaspress or 0
-    push_history(gasHistory, math.min(historyChartMax, gasPower / 1000))
+    push_history(gasHistory, math.min(historyChartMax, math.max(0, gasPower / 1000)))
 end
 
 local function read_presreg()
@@ -641,9 +649,11 @@ local function read_cable_analyzer()
 end
 
 local autoGenActive = false
+local sensors_ready = false
 
 local function update_auto_gen_state()
-    local wPct = windCount > 0 and math.min(100, (windPower / windMaxpower) * 100) or 0
+    if not sensors_ready then return end
+    local wPct = (windCount > 0 and windMaxpower > 0) and math.min(100, (windPower / windMaxpower) * 100) or 0
     if not autoGenActive then
         if (wPct < auto_on_wind_pct or solarPct < auto_on_solar_pct) and batPct < auto_on_bat_pct then
             autoGenActive = true
@@ -2123,7 +2133,7 @@ function deserialize(blob)
     if type(blob) ~= "string" or blob == "" then return end
     local ok, decoded = pcall(util.json.decode, blob)
     if not ok or type(decoded) ~= "table" then return end
-    if type(decoded.view) == "string" then view = decoded.view end
+    if type(decoded.view) == "string" and surfaces[decoded.view] ~= nil then view = decoded.view end
     if decoded.solid == "on"  then solidForceState = true
     elseif decoded.solid == "off" then solidForceState = false
     else solidForceState = nil end
@@ -2161,6 +2171,7 @@ while true do
         read_presreg()
         read_battery()
         read_cable_analyzer()
+        sensors_ready = true
         dashboard_render(false)
     end
 
