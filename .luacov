@@ -1,0 +1,2 @@
+-- luacov configuration: report on the PIAC script only, not the harness.
+include = { "Lua %- PIAC %- Power Info and Control" }
