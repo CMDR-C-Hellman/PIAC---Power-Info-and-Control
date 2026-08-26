@@ -349,8 +349,12 @@ local function fmt_energy(joules)
 end
 
 local function push_history(buf, val)
-    table.remove(buf, 1)
-    buf[#buf + 1] = val
+    local v = tonumber(val) or 0
+    if v ~= v then v = 0 end
+    buf[#buf + 1] = v
+    while #buf > HISTORY_LEN do
+        table.remove(buf, 1)
+    end
 end
 
 local function reset_handles()
@@ -548,7 +552,7 @@ end
 
 local function read_solid_generators()
     solidCount, solidOnCount, solidPower = U.read_generator_group(MEM_PREFAB_SOLID)
-    push_history(solidHistory, math.min(historyChartMax, solidPower / 1000))
+    push_history(solidHistory, math.min(historyChartMax, math.max(0, solidPower / 1000)))
 end
 
 local function read_gas_generators()
@@ -556,7 +560,7 @@ local function read_gas_generators()
 
     local prefab = U.selected_prefab(MEM_PREFAB_GAS)
     gasPct = prefab ~= nil and (batch_read(prefab, LT.Pressure, LBM.Sum) or 0) or 0
-    push_history(gasHistory, math.min(historyChartMax, gasPower / 1000))
+    push_history(gasHistory, math.min(historyChartMax, math.max(0, gasPower / 1000)))
 end
 
 local function read_presreg()
@@ -617,6 +621,7 @@ local function read_cable_analyzer()
 end
 
 local autoGenActive = false
+local sensors_ready = false
 
 -- Resolves a force tri-state (or auto mode) into the On value to write.
 function U.force_state_target(state)
@@ -625,6 +630,7 @@ function U.force_state_target(state)
 end
 
 local function update_auto_gen_state()
+    if not sensors_ready then return end
     local wPct = U.wind_pct()
     if not autoGenActive then
         if (wPct < auto_on_wind_pct or solarPct < auto_on_solar_pct) and batPct < auto_on_bat_pct then
@@ -1710,7 +1716,7 @@ function deserialize(blob)
     if type(blob) ~= "string" or blob == "" then return end
     local ok, decoded = pcall(util.json.decode, blob)
     if not ok or type(decoded) ~= "table" then return end
-    if type(decoded.view) == "string" then view = decoded.view end
+    if type(decoded.view) == "string" and surfaces[decoded.view] ~= nil then view = decoded.view end
     if decoded.solid == "on"  then solidForceState = true
     elseif decoded.solid == "off" then solidForceState = false
     else solidForceState = nil end
@@ -1748,6 +1754,7 @@ while true do
         read_presreg()
         read_battery()
         read_cable_analyzer()
+        sensors_ready = true
         dashboard_render(false)
     end
 
