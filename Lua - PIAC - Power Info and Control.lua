@@ -12,6 +12,9 @@
 --   - Energy usage chart by cable analyzer data
 --   - Solar Tracker Maxi MK1 rebuilt into lua with configurable settings
 
+-- Namespaces for shared helpers: U = data/state utilities, UI = surface element helpers.
+local U, UI = {}, {}
+
 -- ==================== SURFACES & VIEW ====================
 
 local surfaces = {
@@ -247,6 +250,31 @@ local C = {
     btn_auto    = "#1E3A5F",
 }
 
+-- ==================== SHARED NUMERIC HELPERS ====================
+
+function U.clamp(value, min_v, max_v)
+    if value < min_v then return min_v end
+    if value > max_v then return max_v end
+    return value
+end
+
+-- Replaces nil and NaN with a default.
+function U.num_or(value, default)
+    if value == nil or value ~= value then return default end
+    return value
+end
+
+-- Device count derived from a summed and averaged batch read of the same logic type.
+function U.count_from_sum_avg(sum, avg)
+    if sum == nil or avg == nil or avg == 0 then return 0 end
+    return math.floor(math.abs(sum / avg) + 0.5)
+end
+
+function U.ratio_pct(part, whole)
+    if whole == nil or whole <= 0 then return 0 end
+    return (part / whole) * 100
+end
+
 -- ==================== MEMORY HELPERS ====================
 
 local function write(address, value)
@@ -257,21 +285,23 @@ local function read(address)
     return mem_read(address) or 0
 end
 
-local function selected_prefab(mem_slot)
-    local prefab = tonumber(read(mem_slot)) or 0
-    if prefab == 0 then return nil end
-    return prefab
+function U.read_num(address, default)
+    return U.num_or(tonumber(read(address)), default)
 end
 
-local function selected_namehash(mem_slot)
-    local namehash = tonumber(read(mem_slot)) or 0
-    if namehash == 0 then return nil end
-    return namehash
+-- Hash memory slots store 0 to mean "nothing selected".
+function U.selected_hash(mem_slot)
+    local value = U.read_num(mem_slot, 0)
+    if value == 0 then return nil end
+    return value
 end
+
+U.selected_prefab   = U.selected_hash
+U.selected_namehash = U.selected_hash
 
 local function selected_hash_pair(prefab_mem_slot, namehash_mem_slot)
-    local prefab = selected_prefab(prefab_mem_slot)
-    local namehash = selected_namehash(namehash_mem_slot)
+    local prefab = U.selected_prefab(prefab_mem_slot)
+    local namehash = U.selected_namehash(namehash_mem_slot)
     if prefab == nil or namehash == nil then return nil, nil end
     return prefab, namehash
 end
@@ -333,42 +363,65 @@ local function reset_handles()
     }
 end
 
+function U.game_time_parts()
+    local gt = util.game_time()
+    return math.floor(gt / 3600), math.floor((gt % 3600) / 60), math.floor((gt % 3600) % 60)
+end
+
+function U.wind_pct()
+    if windCount <= 0 then return 0 end
+    return math.min(100, U.ratio_pct(windPower, windMaxpower))
+end
+
+-- Generators are tracked as a tri-state: true = forced on, false = forced off, nil = auto.
+function U.read_force_state(address)
+    local value = read(address)
+    if value == 1 then return true end
+    if value == 2 then return false end
+    return nil
+end
+
+function U.write_force_state(address, state)
+    if state == true then write(address, 1)
+    elseif state == false then write(address, 2)
+    else write(address, 0) end
+end
+
 -- ==================== INITIALIZATION ====================
 
 local function initialize_settings()
     if read(MEM_SETTINGS_INIT) == 1 then
-        windMaxPowerPerTurbine = tonumber(read(MEM_WIND_MAX_POWER)) or 5000
+        windMaxPowerPerTurbine = U.read_num(MEM_WIND_MAX_POWER, 5000)
         settings_wind_max_power_input = tostring(windMaxPowerPerTurbine)
-        local savedHistoryMax = tonumber(read(MEM_HISTORY_MAX)) or 0
+        local savedHistoryMax = U.read_num(MEM_HISTORY_MAX, 0)
         if savedHistoryMax <= 0 then
             savedHistoryMax = 100
             write(MEM_HISTORY_MAX, savedHistoryMax)
         end
-        historyChartMax = savedHistoryMax
-        if historyChartMax < 10 then historyChartMax = 10 end
+        historyChartMax = math.max(10, savedHistoryMax)
         settings_history_max_input = tostring(historyChartMax)
-        auto_on_wind_pct  = tonumber(read(MEM_AUTO_ON_WIND))  or 5
-        auto_on_solar_pct = tonumber(read(MEM_AUTO_ON_SOLAR)) or 5
-        auto_on_bat_pct   = tonumber(read(MEM_AUTO_ON_BAT))   or 10
-        auto_off_ren_pct  = tonumber(read(MEM_AUTO_OFF_REN))  or 10
-        auto_off_bat_pct  = tonumber(read(MEM_AUTO_OFF_BAT))  or 15
+        auto_on_wind_pct  = U.read_num(MEM_AUTO_ON_WIND,  5)
+        auto_on_solar_pct = U.read_num(MEM_AUTO_ON_SOLAR, 5)
+        auto_on_bat_pct   = U.read_num(MEM_AUTO_ON_BAT,   10)
+        auto_off_ren_pct  = U.read_num(MEM_AUTO_OFF_REN,  10)
+        auto_off_bat_pct  = U.read_num(MEM_AUTO_OFF_BAT,  15)
         settings_auto_on_wind_input  = tostring(auto_on_wind_pct)
         settings_auto_on_solar_input = tostring(auto_on_solar_pct)
         settings_auto_on_bat_input   = tostring(auto_on_bat_pct)
         settings_auto_off_ren_input  = tostring(auto_off_ren_pct)
         settings_auto_off_bat_input  = tostring(auto_off_bat_pct)
-        mk1_PanelPortPos  = tonumber(read(MEM_MK1_PANEL_PORT))  or 2
-        mk1_SensorPortPos = tonumber(read(MEM_MK1_SENSOR_PORT)) or 2
-        mk1_pMode         = tonumber(read(MEM_MK1_PMODE))        or 0
-        mk1_LowOutPut     = tonumber(read(MEM_MK1_LOW_OUTPUT))   or 40
-        mk1_LowSunAngle   = tonumber(read(MEM_MK1_LOW_SUN))      or 75
-        mk1_Enabled       = (tonumber(read(MEM_MK1_ENABLED)) or 1) ~= 0
+        mk1_PanelPortPos  = U.read_num(MEM_MK1_PANEL_PORT,  2)
+        mk1_SensorPortPos = U.read_num(MEM_MK1_SENSOR_PORT, 2)
+        mk1_pMode         = U.read_num(MEM_MK1_PMODE,       0)
+        mk1_LowOutPut     = U.read_num(MEM_MK1_LOW_OUTPUT,  40)
+        mk1_LowSunAngle   = U.read_num(MEM_MK1_LOW_SUN,     75)
+        mk1_Enabled       = U.read_num(MEM_MK1_ENABLED,     1) ~= 0
         settings_mk1_panel_port_input  = tostring(mk1_PanelPortPos)
         settings_mk1_sensor_port_input = tostring(mk1_SensorPortPos)
         settings_mk1_pmode_input       = tostring(mk1_pMode)
         settings_mk1_low_output_input  = tostring(mk1_LowOutPut)
         settings_mk1_low_sun_input     = tostring(mk1_LowSunAngle)
-        local stored_ticks = tonumber(read(MEM_REFRESH_TICKS)) or 0
+        local stored_ticks = U.read_num(MEM_REFRESH_TICKS, 0)
         if stored_ticks >= 1 then
             LIVE_REFRESH_TICKS = math.min(120, stored_ticks)
         end
@@ -398,57 +451,46 @@ local function initialize_settings()
 end
 
 local function load_force_states()
-    local sv = read(MEM_SOLID_FORCE)
-    if sv == 1 then solidForceState = true
-    elseif sv == 2 then solidForceState = false
-    else solidForceState = nil end
-
-    local gv = read(MEM_GAS_FORCE)
-    if gv == 1 then gasForceState = true
-    elseif gv == 2 then gasForceState = false
-    else gasForceState = nil end
+    solidForceState = U.read_force_state(MEM_SOLID_FORCE)
+    gasForceState   = U.read_force_state(MEM_GAS_FORCE)
 end
 
 local function save_force_states()
-    if solidForceState == true then write(MEM_SOLID_FORCE, 1)
-    elseif solidForceState == false then write(MEM_SOLID_FORCE, 2)
-    else write(MEM_SOLID_FORCE, 0) end
-
-    if gasForceState == true then write(MEM_GAS_FORCE, 1)
-    elseif gasForceState == false then write(MEM_GAS_FORCE, 2)
-    else write(MEM_GAS_FORCE, 0) end
+    U.write_force_state(MEM_SOLID_FORCE, solidForceState)
+    U.write_force_state(MEM_GAS_FORCE,   gasForceState)
 end
 
 -- ==================== DATA COLLECTION ====================
 
+-- Average of a named (prefab + name hash) device reading, NaN filtered out.
+function U.named_avg(prefab, namehash, logic_type)
+    local value = batch_read_name(prefab, namehash, logic_type, LBM.Average)
+    if value ~= value then return nil end
+    return value
+end
+
 local function read_wind()
-    local prefab = selected_prefab(MEM_PREFAB_WIND)
-    if prefab == nil then
-        windPower = 0
-        windCount = 0
-        windMaxpower = 0
-        push_history(windHistory, 0)
-        return
-    end
+    local prefab = U.selected_prefab(MEM_PREFAB_WIND)
     local sumPower, avgPower
-    sumPower = batch_read(prefab, LT.PowerGeneration, LBM.Sum)
-    avgPower = batch_read(prefab, LT.PowerGeneration, LBM.Average)
+    if prefab ~= nil then
+        sumPower = batch_read(prefab, LT.PowerGeneration, LBM.Sum)
+        avgPower = batch_read(prefab, LT.PowerGeneration, LBM.Average)
+    end
 
     if sumPower ~= nil and avgPower ~= nil and avgPower > 0 then
         windPower    = sumPower
-        windCount    = math.floor((sumPower / avgPower) + 0.5)
+        windCount    = U.count_from_sum_avg(sumPower, avgPower)
         windMaxpower = windCount * windMaxPowerPerTurbine
-        push_history(windHistory, math.min(100, (windPower / windMaxpower) * 100))
     else
         windPower    = 0
         windCount    = 0
         windMaxpower = 0
-        push_history(windHistory, 0)
     end
+    push_history(windHistory, U.wind_pct())
 end
 
 local function read_solar()
-    local prefab = selected_prefab(MEM_PREFAB_SOLAR)
+    local prefab = U.selected_prefab(MEM_PREFAB_SOLAR)
     if prefab == nil then
         solarCount = 0
         solarCharge = 0
@@ -471,99 +513,49 @@ local function read_solar()
         maxChg = sumM or 0
 
         if sumC ~= nil and sumC > 0 then
-            local avgC = batch_read(prefab, LT.Charge, LBM.Average)
-            if avgC ~= nil and avgC > 0 then
-                count = math.floor((sumC / avgC) + 0.5)
-            end
+            count = U.count_from_sum_avg(sumC, batch_read(prefab, LT.Charge, LBM.Average))
         elseif sumM ~= nil and sumM > 0 then
-            local avgM = batch_read(prefab, LT.Maximum, LBM.Average)
-            if avgM ~= nil and avgM > 0 then
-                count = math.floor((sumM / avgM) + 0.5)
-            end
+            count = U.count_from_sum_avg(sumM, batch_read(prefab, LT.Maximum, LBM.Average))
         end
     end
 
     solarCount     = count
     solarCharge    = charge
     solarMaxCharge = maxChg
-    solarPct       = maxChg > 0 and (charge / maxChg) * 100 or 0
+    solarPct       = U.ratio_pct(charge, maxChg)
     push_history(solarHistory, solarPct)
 end
 
+-- Shared generator batch read: returns total count, running count and summed output.
+function U.read_generator_group(mem_slot)
+    local prefab = U.selected_prefab(mem_slot)
+    if prefab == nil then return 0, 0, 0 end
+
+    local sumOn   = batch_read(prefab, LT.On,              LBM.Sum)
+    local sumHash = batch_read(prefab, LT.PrefabHash,      LBM.Sum)
+    local avgHash = batch_read(prefab, LT.PrefabHash,      LBM.Average)
+    local power   = batch_read(prefab, LT.PowerGeneration, LBM.Sum)
+
+    if sumOn == nil then return 0, 0, 0 end
+
+    local onCount = math.floor(sumOn + 0.5)
+    local total   = U.count_from_sum_avg(sumHash, avgHash)
+    if total < onCount then total = onCount end
+    if total < 1 and onCount > 0 then total = 1 end
+
+    return U.num_or(total, 0), U.num_or(onCount, 0), U.num_or(power, 0)
+end
+
 local function read_solid_generators()
-    local prefab = selected_prefab(MEM_PREFAB_SOLID)
-    if prefab == nil then
-        solidCount = 0
-        solidOnCount = 0
-        solidPower = 0
-        push_history(solidHistory, 0)
-        return
-    end
-    local sumOn, sumHash, avgHash, power
-    sumOn   = batch_read(prefab, LT.On,              LBM.Sum)
-    sumHash = batch_read(prefab, LT.PrefabHash,      LBM.Sum)
-    avgHash = batch_read(prefab, LT.PrefabHash,      LBM.Average)
-    power   = batch_read(prefab, LT.PowerGeneration, LBM.Sum)
-
-    local onCount = 0
-    local total   = 0
-    local pwr     = 0
-
-    if sumOn ~= nil then
-        onCount = math.floor(sumOn + 0.5)
-        if sumHash ~= nil and avgHash ~= nil and avgHash ~= 0 then
-            total = math.floor(math.abs(sumHash / avgHash) + 0.5)
-        end
-        if total < onCount then total = onCount end
-        if total < 1 and onCount > 0 then total = 1 end
-        pwr = power or 0
-    end
-
-    if total ~= total or total == nil then total = 0 end
-    if onCount ~= onCount or onCount == nil then onCount = 0 end
-    if pwr ~= pwr or pwr == nil then pwr = 0 end
-
-    solidCount   = total
-    solidOnCount = onCount
-    solidPower   = pwr
+    solidCount, solidOnCount, solidPower = U.read_generator_group(MEM_PREFAB_SOLID)
     push_history(solidHistory, math.min(historyChartMax, solidPower / 1000))
 end
 
 local function read_gas_generators()
-    local prefab = selected_prefab(MEM_PREFAB_GAS)
-    if prefab == nil then
-        gasCount = 0
-        gasOnCount = 0
-        gasPower = 0
-        gasPct = 0
-        push_history(gasHistory, 0)
-        return
-    end
-    local sumOn, sumHash, avgHash, power, gaspress
-    sumOn    = batch_read(prefab, LT.On,              LBM.Sum)
-    sumHash  = batch_read(prefab, LT.PrefabHash,      LBM.Sum)
-    avgHash  = batch_read(prefab, LT.PrefabHash,      LBM.Average)
-    power    = batch_read(prefab, LT.PowerGeneration, LBM.Sum)
-    gaspress = batch_read(prefab, LT.Pressure,        LBM.Sum)
+    gasCount, gasOnCount, gasPower = U.read_generator_group(MEM_PREFAB_GAS)
 
-    local onCount = 0
-    local total   = 0
-    local pwr     = 0
-
-    if sumOn ~= nil then
-        onCount = math.floor(sumOn + 0.5)
-        if sumHash ~= nil and avgHash ~= nil and avgHash ~= 0 then
-            total = math.floor(math.abs(sumHash / avgHash) + 0.5)
-        end
-        if total < onCount then total = onCount end
-        if total < 1 and onCount > 0 then total = 1 end
-        pwr = power or 0
-    end
-
-    gasCount   = total
-    gasOnCount = onCount
-    gasPower   = pwr
-    gasPct     = gaspress or 0
+    local prefab = U.selected_prefab(MEM_PREFAB_GAS)
+    gasPct = prefab ~= nil and (batch_read(prefab, LT.Pressure, LBM.Sum) or 0) or 0
     push_history(gasHistory, math.min(historyChartMax, gasPower / 1000))
 end
 
@@ -576,27 +568,16 @@ local function read_presreg()
         return
     end
 
-    local sumOn
-    local setting
-    local total = 0
+    local on      = batch_read_name(named_prefab, named_namehash, LT.On, LBM.Average)
+    local setting = U.named_avg(named_prefab, named_namehash, LT.Setting)
 
-    sumOn = batch_read_name(named_prefab, named_namehash, LT.On, LBM.Average)
-    setting = batch_read_name(named_prefab, named_namehash, LT.Setting, LBM.Average)
-    if sumOn ~= nil then
-        total = 1
-    end
-
-    presregCount = total
-    if setting ~= nil and setting == setting then
-        presregSetting = setting
-    else
-        presregSetting = 0
-    end
+    presregCount   = on ~= nil and 1 or 0
+    presregSetting = U.num_or(setting, 0)
     push_history(presregHistory, math.min(100, presregCount))
 end
 
 local function read_battery()
-    local prefab = selected_prefab(MEM_PREFAB_BAT)
+    local prefab = U.selected_prefab(MEM_PREFAB_BAT)
     if prefab == nil then
         batCharge = 0
         batMax = 0
@@ -612,7 +593,7 @@ local function read_battery()
     if chargeAvg ~= nil and maxcapAvg ~= nil then
         batCharge = chargeSum or 0
         batMax = maxcapSum or 0
-        batPct = maxcapAvg > 0 and (chargeAvg / maxcapAvg) * 100 or 0
+        batPct = U.ratio_pct(chargeAvg, maxcapAvg)
     else
         batCharge = 0
         batMax = 0
@@ -630,20 +611,21 @@ local function read_cable_analyzer()
         return
     end
 
-    local actual = batch_read_name(named_prefab, named_namehash, LT.PowerActual, LBM.Average)
-    if actual ~= nil and actual == actual then
-        cablePower = actual
-    else
-        cablePower = 0
-    end
+    cablePower = U.num_or(U.named_avg(named_prefab, named_namehash, LT.PowerActual), 0)
 
     push_history(cableHistory, math.min(historyChartMax, math.max(0, cablePower / 1000)))
 end
 
 local autoGenActive = false
 
+-- Resolves a force tri-state (or auto mode) into the On value to write.
+function U.force_state_target(state)
+    if state == nil then return autoGenActive and 1 or 0 end
+    return state and 1 or 0
+end
+
 local function update_auto_gen_state()
-    local wPct = windCount > 0 and math.min(100, (windPower / windMaxpower) * 100) or 0
+    local wPct = U.wind_pct()
     if not autoGenActive then
         if (wPct < auto_on_wind_pct or solarPct < auto_on_solar_pct) and batPct < auto_on_bat_pct then
             autoGenActive = true
@@ -655,51 +637,32 @@ local function update_auto_gen_state()
     end
 end
 
-local function apply_solid_override()
-    local prefab = selected_prefab(MEM_PREFAB_SOLID)
+U.last_written_on = {}
+
+-- write_on_change_only avoids re-issuing identical writes (gas generators loop otherwise).
+function U.apply_generator_override(key, mem_slot, force_state, write_on_change_only)
+    local prefab = U.selected_prefab(mem_slot)
     if prefab == nil then return end
-    local val
-    if solidForceState == true then
-        val = 1
-    elseif solidForceState == false then
-        val = 0
-    else
-        val = autoGenActive and 1 or 0
-    end
+    local val = U.force_state_target(force_state)
+    if write_on_change_only and U.last_written_on[key] == val then return end
     batch_write(prefab, LT.On, val)
+    U.last_written_on[key] = val
 end
 
-local last_gas_on = nil
+local function apply_solid_override()
+    U.apply_generator_override("solid", MEM_PREFAB_SOLID, solidForceState, false)
+end
+
 local function apply_gas_override()
-    local prefab = selected_prefab(MEM_PREFAB_GAS)
-    if prefab == nil then return end
-    local val
-    if gasForceState == true then
-        val = 1
-    elseif gasForceState == false then
-        val = 0
-    else
-        val = autoGenActive and 1 or 0
-    end
-    if last_gas_on ~= val then
-        batch_write(prefab, LT.On, val)
-        last_gas_on = val
-    end
+    U.apply_generator_override("gas", MEM_PREFAB_GAS, gasForceState, true)
 end
 
 local function adjust_presreg_setting(delta)
     local named_prefab, named_namehash = selected_hash_pair(MEM_PREFAB_PRESREG, MEM_NAMEHASH_PRESREG)
     if named_prefab == nil then return end
 
-    local current = batch_read_name(named_prefab, named_namehash, LT.Setting, LBM.Average)
-    if current == nil or current ~= current then
-        current = 0
-    end
-
-    local next_setting = current + delta
-    if next_setting < 0 then
-        next_setting = 0
-    end
+    local current = U.num_or(U.named_avg(named_prefab, named_namehash, LT.Setting), 0)
+    local next_setting = math.max(0, current + delta)
 
     batch_write_name(named_prefab, named_namehash, LT.Setting, next_setting)
     presregSetting = next_setting
@@ -711,15 +674,12 @@ local DEBUG_LOG_ENABLED = false
 
 local function log_action(message)
     if not DEBUG_LOG_ENABLED then return end
-    local gt  = util.game_time()
-    local gtH = math.floor(gt / 3600)
-    local gtM = math.floor((gt % 3600) / 60)
-    local gtS = math.floor((gt % 3600) % 60)
+    local gtH, gtM, gtS = U.game_time_parts()
     print("[PIAC] H" .. gtH .. " : M" .. gtM .. " : S" .. gtS .. " | " .. tostring(message))
 end
 
 local function wrap_degrees(value)
-    local v = (tonumber(value) or 0) % 360
+    local v = U.num_or(tonumber(value), 0) % 360
     if v < 0 then v = v + 360 end
     return v
 end
@@ -738,8 +698,8 @@ end
 
 local function mk1_write_panels(horizontal, vertical)
     local h = wrap_degrees(horizontal)
-    local v = math.max(0, math.min(180, tonumber(vertical) or 0))
-    local sel = selected_prefab(MEM_PREFAB_SOLAR)
+    local v = U.clamp(U.num_or(tonumber(vertical), 0), 0, 180)
+    local sel = U.selected_prefab(MEM_PREFAB_SOLAR)
     if sel == nil then return false end
     batch_write(sel, LT.Horizontal, h)
     batch_write(sel, LT.Vertical,   v)
@@ -747,11 +707,9 @@ local function mk1_write_panels(horizontal, vertical)
 end
 
 local function mk1_max_panel_output_pct()
-    local max_ratio = 0
-    local sel = selected_prefab(MEM_PREFAB_SOLAR)
+    local sel = U.selected_prefab(MEM_PREFAB_SOLAR)
     if sel == nil then return 0 end
-    local ratio = batch_read(sel, LT.Ratio, LBM.Average)
-    if ratio ~= nil and ratio == ratio then max_ratio = ratio end
+    local max_ratio = U.num_or(batch_read(sel, LT.Ratio, LBM.Average), 0)
     return math.floor(max_ratio * 100 + 0.5)
 end
 
@@ -793,7 +751,7 @@ end
 
 local function tick_solar_mk1()
     if not mk1_Enabled then return end
-    if selected_prefab(MEM_PREFAB_SOLAR) == nil then return end
+    if U.selected_prefab(MEM_PREFAB_SOLAR) == nil then return end
 
     local sensor = mk1_find_daylight_sensor()
     if sensor == nil then return end
@@ -813,14 +771,21 @@ end
 
 -- ==================== SETTINGS DEVICE CACHE ====================
 
-local piac_filter_wind     = function(d) return wind_prefabs[   tonumber(d and d.prefab_hash) or 0] == true end
-local piac_filter_solar    = function(d) return solar_prefabs[  tonumber(d and d.prefab_hash) or 0] == true end
-local piac_filter_solid    = function(d) return solid_prefabs[  tonumber(d and d.prefab_hash) or 0] == true end
-local piac_filter_gas      = function(d) return gas_prefabs[    tonumber(d and d.prefab_hash) or 0] == true end
-local piac_filter_presreg  = function(d) return presreg_prefabs[tonumber(d and d.prefab_hash) or 0] == true end
-local piac_filter_bat      = function(d) return battery_prefabs[tonumber(d and d.prefab_hash) or 0] == true end
-local piac_filter_cable    = function(d) return cable_prefabs[  tonumber(d and d.prefab_hash) or 0] == true end
-local piac_filter_daylight = function(d) return daylight_sensor_prefabs[tonumber(d and d.prefab_hash) or 0] == true end
+-- Builds a device predicate matching any prefab hash in the given set.
+function U.prefab_filter(prefab_set)
+    return function(d)
+        return prefab_set[tonumber(d and d.prefab_hash) or 0] == true
+    end
+end
+
+local piac_filter_wind     = U.prefab_filter(wind_prefabs)
+local piac_filter_solar    = U.prefab_filter(solar_prefabs)
+local piac_filter_solid    = U.prefab_filter(solid_prefabs)
+local piac_filter_gas      = U.prefab_filter(gas_prefabs)
+local piac_filter_presreg  = U.prefab_filter(presreg_prefabs)
+local piac_filter_bat      = U.prefab_filter(battery_prefabs)
+local piac_filter_cable    = U.prefab_filter(cable_prefabs)
+local piac_filter_daylight = U.prefab_filter(daylight_sensor_prefabs)
 
 local function build_piac_device_options(devs, predicate)
     local options    = { "Select" }
@@ -840,8 +805,8 @@ local function build_piac_device_options(devs, predicate)
 end
 
 local function piac_selected_index_from_saved(candidates, mem_prefab, mem_namehash)
-    local saved_prefab = tonumber(read(mem_prefab)) or 0
-    local saved_namehash = mem_namehash ~= nil and (tonumber(read(mem_namehash)) or 0) or 0
+    local saved_prefab = U.read_num(mem_prefab, 0)
+    local saved_namehash = mem_namehash ~= nil and U.read_num(mem_namehash, 0) or 0
     if saved_prefab == 0 then return 0 end
     for i, dev in ipairs(candidates) do
         local ph = tonumber(dev and dev.prefab_hash) or 0
@@ -893,36 +858,270 @@ end
 local dashboard_render
 local set_view
 
-local function render_header()
-    local header = s:element({
-        id = "header_bg",
-        type = "panel",
-        rect = { unit = "px", x = 0, y = 0, w = W, h = 30 },
-        style = { bg = C.header }
-    })
-    header:element({
-        id = "title",
-        type = "label",
-        rect = { unit = "px", x = 14, y = 6, w = 300, h = 20 },
-        props = { text = "PIAC - Power Info and Control" },
-        style = { font_size = 14, color = C.text, align = "left" }
-    })
+function UI.px(x, y, w, h)
+    return { unit = "px", x = x, y = y, w = w, h = h }
+end
 
-    local statTxt = status_text(solarPct)
+function UI.add_label(parent, id, rect, text, style)
+    return parent:element({
+        id    = id,
+        type  = "label",
+        rect  = rect,
+        props = { text = text },
+        style = style
+    })
+end
+
+function UI.add_panel(parent, id, rect, bg)
+    return parent:element({ id = id, type = "panel", rect = rect, style = { bg = bg } })
+end
+
+-- Applies props/style to a handle that may not exist (view not rendered yet).
+function UI.set_handle(handle, props, style)
+    if handle == nil then return end
+    if props ~= nil then handle:set_props(props) end
+    if style ~= nil then handle:set_style(style) end
+end
+
+function UI.tab_style(is_active, inactive_bg, inactive_gradient, font_size)
+    return {
+        bg           = is_active and "#6844aa" or inactive_bg,
+        text         = "#FFFFFF",
+        font_size    = font_size,
+        gradient     = is_active and "#3b1f88" or inactive_gradient,
+        gradient_dir = "vertical"
+    }
+end
+
+function UI.nav_tab_style(is_active)
+    return UI.tab_style(is_active, "#333344", "#1c1c2e", 11)
+end
+
+function UI.subtab_style(is_active)
+    return UI.tab_style(is_active, "#1c1c2e", "#111120", 10)
+end
+
+function UI.ctrl_btn_style(bg, font_size)
+    return {
+        bg           = bg,
+        text         = "#FFFFFF",
+        font_size    = font_size or 9,
+        gradient     = "#0d0b1e",
+        gradient_dir = "vertical"
+    }
+end
+
+-- ON / OFF / AUTO button colouring for a force tri-state.
+function UI.force_btn_style(state, mode)
+    if mode == "on"  then return UI.ctrl_btn_style(state == true  and C.green  or C.btn_on) end
+    if mode == "off" then return UI.ctrl_btn_style(state == false and C.red    or C.btn_off) end
+    return UI.ctrl_btn_style(state == nil and C.accent or C.btn_auto)
+end
+
+UI.FORCE_BTN_MODES = {
+    { suffix = "btn_on",   text = "ON",   mode = "on",   state = true },
+    { suffix = "btn_off",  text = "OFF",  mode = "off",  state = false },
+    { suffix = "btn_auto", text = "AUTO", mode = "auto", state = nil },
+}
+
+function UI.status_label_style(color)
+    return { font_size = 11, color = color, align = "left" }
+end
+
+UI.GEN_LABEL_STYLE  = { font_size = 8, color = C.text, align = "left" }
+UI.GEN_DIM_STYLE    = { font_size = 8, color = C.text_dim, align = "left" }
+UI.SETTINGS_LABEL_STYLE = { font_size = 9, color = "#94A3B8", align = "left" }
+UI.SETTINGS_TITLE_STYLE = { font_size = 10, color = C.accent, align = "left" }
+UI.SETTINGS_HINT_STYLE  = { font_size = 7, color = C.text_muted, align = "left" }
+
+function UI.gen_status_style(is_active)
+    return { font_size = 8, color = is_active and C.gen_on or C.gen_off, align = "left" }
+end
+
+function UI.gen_count_text(total, running)
+    if total <= 0 then return "No generators detected" end
+    return "DETECTED: " .. total .. "  RUNNING: " .. running
+end
+
+function UI.power_chart_props()
+    return {
+        series        = { windHistory, solarHistory, solidHistory, gasHistory, cableHistory },
+        series_colors = { C.blue, C.yellow, C.orange, C.green, C.red },
+        series_labels = { "Wind %", "Solar %", "Gen kW", "Gas kW", "Grid kW usage" },
+        min = 0,
+        max = historyChartMax,
+    }
+end
+
+function UI.bat_sparkline_props()
+    return { series = { batHistory }, series_colors = { pct_color(batPct) }, min = 0, max = 100 }
+end
+
+function UI.bat_pct_style()
+    return { font_size = 16, color = pct_color(batPct), align = "center" }
+end
+
+function UI.bat_progress_style()
+    return { bg = "#1A2540", fill = pct_color(batPct) }
+end
+
+function UI.bat_energy_text()
+    return fmt_energy(batCharge) .. " / " .. fmt_energy(batMax)
+end
+
+-- A generator panel shows ON when forced on, or when any unit is running while on auto.
+function U.generator_display_active(force_state, on_count)
+    if force_state ~= nil then return force_state end
+    return U.num_or(on_count, 0) > 0
+end
+
+-- Solid generators report remaining fuel through slot 0's quantity (out of 1000).
+function U.solid_fuel_levels()
+    local prefab = U.selected_prefab(MEM_PREFAB_SOLID)
+    local slot = 0
+    if prefab ~= nil then
+        slot = batch_read_slot(prefab, 0, LST.Quantity, LBM.Sum) or 0
+    end
+    return slot, math.min(100, U.ratio_pct(slot, 1000))
+end
+
+function UI.gas_pressure_text()
+    return "Pressure: " .. fmt(gasPct, 0) .. " kPa"
+end
+
+function UI.presreg_setting_text()
+    if presregCount == 0 then return "Reg Set: N/A" end
+    return "Reg Set: " .. fmt(presregSetting, 1) .. " kPa"
+end
+
+UI.PRESREG_STEPS = {
+    { id = "presreg_btn_p1",  text = "+1",   delta = 1 },
+    { id = "presreg_btn_m1",  text = "-1",   delta = -1 },
+    { id = "presreg_btn_p01", text = "+0.1", delta = 0.1 },
+    { id = "presreg_btn_m01", text = "-0.1", delta = -0.1 },
+}
+
+-- Fuel / pressure bars only differ by their colours and value.
+function UI.add_meter(id, rect, value, bg, fill)
+    return s:element({
+        id    = id,
+        type  = "progress",
+        rect  = rect,
+        props = { value = value, max = "100" },
+        style = { bg = bg, fill = fill }
+    })
+end
+
+function UI.footer_right_text()
+    local gtH, gtM = U.game_time_parts()
+    return string.format("Tick %.0f | ELAPSED %dh %02dm", math.floor(elapsed), gtH, gtM)
+end
+
+-- Solid and gas generator panels share this header block (counts, state, output).
+function UI.render_generator_header(prefix, panel_x, panel_w, panel_y, total, running, power, is_active)
+    local h = handles.overview
+    total, running = U.num_or(total, 0), U.num_or(running, 0)
+    h[prefix .. "_count_lbl"] = UI.add_label(s, prefix .. "_count_lbl",
+        UI.px(panel_x + 8, panel_y + 4, panel_w - 56, 10), UI.gen_count_text(total, running), UI.GEN_LABEL_STYLE)
+    h[prefix .. "_status_dot"] = UI.add_panel(s, prefix .. "_status_dot",
+        UI.px(panel_x + panel_w - 45, panel_y + 6, 5, 5), is_active and C.gen_on or C.gen_off)
+    h[prefix .. "_status_txt"] = UI.add_label(s, prefix .. "_status_txt",
+        UI.px(panel_x + panel_w - 37, panel_y + 4, 30, 10),
+        total == 0 and "N/A" or (is_active and "ON" or "OFF"), UI.gen_status_style(is_active))
+
+    UI.add_label(s, prefix .. "_power_lbl", UI.px(panel_x + 8, panel_y + 18, 46, 10), "Output:", UI.GEN_DIM_STYLE)
+    h[prefix .. "_power_val"] = UI.add_label(s, prefix .. "_power_val",
+        UI.px(panel_x + 54, panel_y + 18, panel_w - 62, 10), fmt_power(power), UI.GEN_DIM_STYLE)
+end
+
+function UI.update_generator_header(prefix, total, running, power, is_active)
+    local h = handles.overview
+    total, running = U.num_or(total, 0), U.num_or(running, 0)
+    UI.set_handle(h[prefix .. "_count_lbl"], { text = UI.gen_count_text(total, running) })
+    UI.set_handle(h[prefix .. "_status_dot"], nil, { bg = is_active and C.gen_on or C.gen_off })
+    UI.set_handle(h[prefix .. "_status_txt"],
+        { text = total == 0 and "N/A" or (is_active and "ON" or "OFF") }, UI.gen_status_style(is_active))
+    UI.set_handle(h[prefix .. "_power_val"], { text = fmt_power(power) })
+end
+
+-- ON / OFF / AUTO control row shared by both generator panels.
+function UI.render_force_buttons(prefix, x, y, btn_w, btn_h, btn_gap, get_state, set_state)
+    for i, mode in ipairs(UI.FORCE_BTN_MODES) do
+        handles.overview[prefix .. "_" .. mode.suffix] = s:element({
+            id    = prefix .. "_" .. mode.suffix,
+            type  = "button",
+            rect  = UI.px(x + (btn_w + btn_gap) * (i - 1), y, btn_w, btn_h),
+            props = { text = mode.text },
+            style = UI.force_btn_style(get_state(), mode.mode),
+            on_click = function()
+                set_state(mode.state)
+                save_force_states()
+                dashboard_render(false)
+            end
+        })
+    end
+end
+
+function UI.update_force_buttons(prefix, state)
+    for _, mode in ipairs(UI.FORCE_BTN_MODES) do
+        UI.set_handle(handles.overview[prefix .. "_" .. mode.suffix], nil, UI.force_btn_style(state, mode.mode))
+    end
+end
+
+function UI.section_title_style(color)
+    return { font_size = 10, color = color, align = "center" }
+end
+
+function UI.source_row_style(color)
+    return { font_size = 9, color = color, align = "left" }
+end
+
+function UI.tracker_status_style()
+    return { font_size = 7, color = mk1_Enabled and C.green or C.red, align = "right" }
+end
+
+function UI.tracker_status_text()
+    return mk1_Enabled and "TRACK ON" or "TRACK OFF"
+end
+
+-- Wind and solar share a "section title + panel with count/generation/utilization rows" layout.
+-- Returns the panel's y so callers can stack the next section below it.
+function UI.render_source_panel(cfg)
+    UI.add_label(s, cfg.prefix .. "_section", UI.px(cfg.x, cfg.y, cfg.col_w, cfg.title_h),
+        cfg.title, UI.section_title_style(cfg.title_color))
+
+    local panel_y = cfg.y + cfg.title_h
+    local panel = UI.add_panel(s, cfg.prefix .. "_info_bg",
+        UI.px(cfg.x, panel_y, cfg.col_w + 2, cfg.panel_h + 5), C.panel)
+    local row_w = cfg.col_w - 14
+
+    handles.overview[cfg.prefix .. "_count"] = UI.add_label(panel, cfg.prefix .. "_count",
+        UI.px(10, 2, row_w, 10), cfg.count_text, UI.source_row_style(C.text))
+    if cfg.extras ~= nil then cfg.extras(panel, row_w) end
+    handles.overview[cfg.prefix .. "_generation"] = UI.add_label(panel, cfg.prefix .. "_generation",
+        UI.px(10, 12, row_w, 10), cfg.generation_text, UI.source_row_style(C.text))
+    handles.overview[cfg.prefix .. "_pct"] = UI.add_label(panel, cfg.prefix .. "_pct",
+        UI.px(10, 22, row_w, 10), "Utilization: " .. fmt(cfg.pct, 1) .. "%", UI.source_row_style(pct_color(cfg.pct)))
+
+    return panel_y
+end
+
+function UI.update_source_panel(prefix, count_text, generation_text, pct)
+    local h = handles.overview
+    UI.set_handle(h[prefix .. "_count"], { text = count_text })
+    UI.set_handle(h[prefix .. "_generation"], { text = generation_text })
+    UI.set_handle(h[prefix .. "_pct"], { text = "Utilization: " .. fmt(pct, 1) .. "%" }, UI.source_row_style(pct_color(pct)))
+end
+
+local function render_header()
+    local header = UI.add_panel(s, "header_bg", UI.px(0, 0, W, 30), C.header)
+    UI.add_label(header, "title", UI.px(14, 6, 300, 20), "PIAC - Power Info and Control",
+        { font_size = 14, color = C.text, align = "left" })
+
     local statCol = status_color(solarPct)
-    handles.header.status_dot = header:element({
-        id = "status_dot",
-        type = "panel",
-        rect = { unit = "px", x = W - 90, y = 12, w = 6, h = 6 },
-        style = { bg = statCol }
-    })
-    handles.header.status_label = header:element({
-        id = "status_label",
-        type = "label",
-        rect = { unit = "px", x = W - 82, y = 7, w = 76, h = 18 },
-        props = { text = statTxt },
-        style = { font_size = 11, color = statCol, align = "left" }
-    })
+    handles.header.status_dot = UI.add_panel(header, "status_dot", UI.px(W - 90, 12, 6, 6), statCol)
+    handles.header.status_label = UI.add_label(header, "status_label", UI.px(W - 82, 7, 76, 18),
+        status_text(solarPct), UI.status_label_style(statCol))
 end
 
 local function render_nav_tabs()
@@ -937,15 +1136,9 @@ local function render_nav_tabs()
         handles.nav[tab.view] = s:element({
             id = tab.id,
             type = "button",
-            rect = { unit = "px", x = (i - 1) * tab_w + 5, y = 34, w = tab_w - 4, h = 22 },
+            rect = UI.px((i - 1) * tab_w + 5, 34, tab_w - 4, 22),
             props = { text = tab.text },
-            style = {
-                bg           = is_active and "#6844aa" or "#333344",
-                text         = "#FFFFFF",
-                font_size    = 11,
-                gradient     = is_active and "#3b1f88" or "#1c1c2e",
-                gradient_dir = "vertical"
-            },
+            style = UI.nav_tab_style(is_active),
             on_click = function()
                 set_view(tab.view)
             end
@@ -954,76 +1147,28 @@ local function render_nav_tabs()
 end
 
 local function render_footer()
-    local footer = s:element({
-        id = "footer_bg",
-        type = "panel",
-        rect = { unit = "px", x = 0, y = H - 18, w = W, h = 18 },
-        style = { bg = C.header }
-    })
-    local gt  = util.game_time()
-    local gtH = math.floor(gt / 3600)
-    local gtM = math.floor((gt % 3600) / 60)
-    handles.footer.left = footer:element({
-        id = "footer_left",
-        type = "label",
-        rect = { unit = "px", x = 8, y = 3, w = 120, h = 14 },
-        props = { text = "Time: " .. currenttime },
-        style = { font_size = 8, color = C.text_muted, align = "left" }
-    })
-    handles.footer.right = footer:element({
-        id = "footer_right",
-        type = "label",
-        rect = { unit = "px", x = W - 200, y = 3, w = 192, h = 14 },
-        props = { text = string.format("Tick %.0f | ELAPSED %dh %02dm", math.floor(elapsed), gtH, gtM) },
-        style = { font_size = 8, color = C.text_muted, align = "right" }
-    })
+    local footer = UI.add_panel(s, "footer_bg", UI.px(0, H - 18, W, 18), C.header)
+    handles.footer.left = UI.add_label(footer, "footer_left", UI.px(8, 3, 120, 14),
+        "Time: " .. currenttime, { font_size = 8, color = C.text_muted, align = "left" })
+    handles.footer.right = UI.add_label(footer, "footer_right", UI.px(W - 200, 3, 192, 14),
+        UI.footer_right_text(), { font_size = 8, color = C.text_muted, align = "right" })
 end
 
 local function update_header_dynamic()
-    local statTxt = status_text(solarPct)
     local statCol = status_color(solarPct)
-    if handles.header.status_dot ~= nil then
-        handles.header.status_dot:set_style({ bg = statCol })
-    end
-    if handles.header.status_label ~= nil then
-        handles.header.status_label:set_props({ text = statTxt })
-        handles.header.status_label:set_style({ font_size = 11, color = statCol, align = "left" })
-    end
+    UI.set_handle(handles.header.status_dot, nil, { bg = statCol })
+    UI.set_handle(handles.header.status_label, { text = status_text(solarPct) }, UI.status_label_style(statCol))
 end
 
 local function update_nav_dynamic()
-    if handles.nav.overview ~= nil then
-        local active = view == "overview"
-        handles.nav.overview:set_style({
-            bg = active and "#6844aa" or "#333344",
-            text = "#FFFFFF",
-            font_size = 11,
-            gradient = active and "#3b1f88" or "#1c1c2e",
-            gradient_dir = "vertical"
-        })
-    end
-    if handles.nav.settings ~= nil then
-        local active = view == "settings"
-        handles.nav.settings:set_style({
-            bg = active and "#6844aa" or "#333344",
-            text = "#FFFFFF",
-            font_size = 11,
-            gradient = active and "#3b1f88" or "#1c1c2e",
-            gradient_dir = "vertical"
-        })
+    for _, name in ipairs({ "overview", "settings" }) do
+        UI.set_handle(handles.nav[name], nil, UI.nav_tab_style(view == name))
     end
 end
 
 local function update_footer_dynamic()
-    local gt  = util.game_time()
-    local gtH = math.floor(gt / 3600)
-    local gtM = math.floor((gt % 3600) / 60)
-    if handles.footer.left ~= nil then
-        handles.footer.left:set_props({ text = "Time: " .. currenttime })
-    end
-    if handles.footer.right ~= nil then
-        handles.footer.right:set_props({ text = string.format("Tick %.0f | ELAPSED %dh %02dm", math.floor(elapsed), gtH, gtM) })
-    end
+    UI.set_handle(handles.footer.left, { text = "Time: " .. currenttime })
+    UI.set_handle(handles.footer.right, { text = UI.footer_right_text() })
 end
 
 -- ==================== OVERVIEW VIEW ====================
@@ -1045,142 +1190,68 @@ local function render_overview()
 
 
     local wind_panel_h = 28
-    s:element({
-        id = "wind_section",
-        type = "label",
-        rect = { unit = "px", x = left_x, y = body_y, w = col_w, h = section_title_h },
-        props = { text = "WIND TURBINES" },
-        style = { font_size = 10, color = C.accent, align = "center" }
-    })
-
-    local wind_panel_y = body_y + section_title_h
-    local wind_panel = s:element({
-        id = "wind_info_bg",
-        type = "panel",
-        rect = { unit = "px", x = left_x, y = wind_panel_y, w = col_w + 2, h = wind_panel_h + 5 },
-        style = { bg = C.panel }
-    })
-    local windPct = windCount > 0 and math.min(100, (windPower / windMaxpower) * 100) or 0
-    handles.overview.wind_count = wind_panel:element({
-        id = "wind_count",
-        type = "label",
-        rect = { unit = "px", x = 10, y = 2, w = col_w - 14, h = 10 },
-        props = { text = "Turbines: " .. windCount },
-        style = { font_size = 9, color = C.text, align = "left" }
-    })
-    handles.overview.wind_generation = wind_panel:element({
-        id = "wind_generation",
-        type = "label",
-        rect = { unit = "px", x = 10, y = 12, w = col_w - 14, h = 10 },
-        props = { text = "Generation: " .. fmt_power(windPower) .. " / " .. fmt_power(windMaxpower) },
-        style = { font_size = 9, color = C.text, align = "left" }
-    })
-    handles.overview.wind_pct = wind_panel:element({
-        id = "wind_pct",
-        type = "label",
-        rect = { unit = "px", x = 10, y = 22, w = col_w - 14, h = 10 },
-        props = { text = "Utilization: " .. fmt(windPct, 1) .. "%" },
-        style = { font_size = 9, color = pct_color(windPct), align = "left" }
+    local wind_panel_y = UI.render_source_panel({
+        prefix          = "wind",
+        title           = "WIND TURBINES",
+        title_color     = C.accent,
+        x               = left_x,
+        y               = body_y,
+        col_w           = col_w,
+        title_h         = section_title_h,
+        panel_h         = wind_panel_h,
+        count_text      = "Turbines: " .. windCount,
+        generation_text = "Generation: " .. fmt_power(windPower) .. " / " .. fmt_power(windMaxpower),
+        pct             = U.wind_pct(),
     })
 
     local solar_panel_h = 28
     local solar_y = wind_panel_y + wind_panel_h + panel_gap
-    s:element({
-        id = "solar_section",
-        type = "label",
-        rect = { unit = "px", x = left_x, y = solar_y, w = col_w , h = section_title_h },
-        props = { text = "SOLAR PANELS" },
-        style = { font_size = 10, color = C.yellow, align = "center" }
-    })
-
-    local solar_panel_y = solar_y + section_title_h
-    local solar_panel = s:element({
-        id = "solar_info_bg",
-        type = "panel",
-        rect = { unit = "px", x = left_x, y = solar_panel_y, w = col_w + 2, h = solar_panel_h + 5 },
-        style = { bg = C.panel }
-    })
-    handles.overview.solar_count = solar_panel:element({
-        id = "solar_count",
-        type = "label",
-        rect = { unit = "px", x = 10, y = 2, w = col_w - 14, h = 10 },
-        props = { text = "Panels: " .. solarCount },
-        style = { font_size = 9, color = C.text, align = "left" }
-    })
-    handles.overview.solar_tracker_status = solar_panel:element({
-        id = "solar_tracker_status",
-        type = "label",
-        rect = { unit = "px", x = 10, y = 2, w = col_w - 14, h = 10 },
-        props = { text = mk1_Enabled and "TRACK ON" or "TRACK OFF" },
-        style = { font_size = 7, color = mk1_Enabled and C.green or C.red, align = "right" }
-    })
-    handles.overview.solar_generation = solar_panel:element({
-        id = "solar_generation",
-        type = "label",
-        rect = { unit = "px", x = 10, y = 12, w = col_w - 14, h = 10 },
-        props = { text = "Generation: " .. fmt_power(solarCharge) .. " / " .. fmt_power(solarMaxCharge) },
-        style = { font_size = 9, color = C.text, align = "left" }
-    })
-    handles.overview.solar_pct = solar_panel:element({
-        id = "solar_pct",
-        type = "label",
-        rect = { unit = "px", x = 10, y = 22, w = col_w - 14, h = 10 },
-        props = { text = "Utilization: " .. fmt(solarPct, 1) .. "%" },
-        style = { font_size = 9, color = pct_color(solarPct), align = "left" }
+    local solar_panel_y = UI.render_source_panel({
+        prefix          = "solar",
+        title           = "SOLAR PANELS",
+        title_color     = C.yellow,
+        x               = left_x,
+        y               = solar_y,
+        col_w           = col_w,
+        title_h         = section_title_h,
+        panel_h         = solar_panel_h,
+        count_text      = "Panels: " .. solarCount,
+        generation_text = "Generation: " .. fmt_power(solarCharge) .. " / " .. fmt_power(solarMaxCharge),
+        pct             = solarPct,
+        extras = function(panel, row_w)
+            handles.overview.solar_tracker_status = UI.add_label(panel, "solar_tracker_status",
+                UI.px(10, 2, row_w, 10), UI.tracker_status_text(), UI.tracker_status_style())
+        end,
     })
 
     local bat_section_y = solar_panel_y + solar_panel_h + panel_gap
     local bat_panel_y = bat_section_y + section_title_h
     local bat_panel_h = math.max(30, top_bottom - bat_panel_y)
 
-    s:element({
-        id = "bat_section_lbl",
-        type = "label",
-        rect = { unit = "px", x = left_x, y = bat_section_y, w = col_w, h = section_title_h },
-        props = { text = "BATTERY" },
-        style = { font_size = 10, color = C.accent, align = "center" }
-    })
-    s:element({
-        id = "bat_panel_bg",
-        type = "panel",
-        rect = { unit = "px", x = left_x, y = bat_panel_y, w = col_w + 2, h = bat_panel_h },
-        style = { bg = C.panel }
-    })
+    UI.add_label(s, "bat_section_lbl", UI.px(left_x, bat_section_y, col_w, section_title_h),
+        "BATTERY", UI.section_title_style(C.accent))
+    UI.add_panel(s, "bat_panel_bg", UI.px(left_x, bat_panel_y, col_w + 2, bat_panel_h), C.panel)
 
     local bat_bar_w = col_w - 36
     local bat_bar_x = left_x + 18
     local spark_h = math.max(6, bat_panel_h - 32)
-    handles.overview.bat_pct = s:element({
-        id = "bat_pct",
-        type = "label",
-        rect = { unit = "px", x = left_x + 8, y = bat_panel_y + 7, w = col_w - 16, h = 14 },
-        props = { text = fmt(batPct, 1) .. "%" },
-        style = { font_size = 16, color = pct_color(batPct), align = "center" }
-    })
-    handles.overview.bat_energy = s:element({
-        id = "bat_energy",
-        type = "label",
-        rect = { unit = "px", x = left_x + 8, y = bat_panel_y + 20, w = col_w - 16, h = 8 },
-        props = { text = fmt_energy(batCharge) .. " / " .. fmt_energy(batMax) },
-        style = { font_size = 7, color = C.text_dim, align = "center" }
-    })
+    handles.overview.bat_pct = UI.add_label(s, "bat_pct",
+        UI.px(left_x + 8, bat_panel_y + 7, col_w - 16, 14), fmt(batPct, 1) .. "%", UI.bat_pct_style())
+    handles.overview.bat_energy = UI.add_label(s, "bat_energy",
+        UI.px(left_x + 8, bat_panel_y + 20, col_w - 16, 8), UI.bat_energy_text(),
+        { font_size = 7, color = C.text_dim, align = "center" })
     handles.overview.bat_progress = s:element({
         id = "bat_progress",
         type = "progress",
-        rect = { unit = "px", x = bat_bar_x, y = bat_panel_y + 28, w = bat_bar_w, h = 6 },
+        rect = UI.px(bat_bar_x, bat_panel_y + 28, bat_bar_w, 6),
         props = { value = batPct, max = "100" },
-        style = { bg = "#1A2540", fill = pct_color(batPct) }
+        style = UI.bat_progress_style()
     })
     handles.overview.bat_sparkline = s:element({
         id = "bat_sparkline",
         type = "linechart",
-        rect = { unit = "px", x = bat_bar_x - 25, y = bat_panel_y + 35, w = bat_bar_w + 20, h = spark_h },
-        props = {
-            series = { batHistory },
-            series_colors = { pct_color(batPct) },
-            min = 0,
-            max = 100,
-        },
+        rect = UI.px(bat_bar_x - 25, bat_panel_y + 35, bat_bar_w + 20, spark_h),
+        props = UI.bat_sparkline_props(),
         style = {
             bg = "transparent",
             show_grid = "true",
@@ -1209,310 +1280,85 @@ local function render_overview()
     local meter_w = math.min(62, math.max(48, right_panel_w - 122))
     local meter_x = right_panel_x + right_panel_w - meter_w - 8
 
-    s:element({
-        id = "solid_section",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x, y = body_y, w = right_panel_w, h = title_h },
-        props = { text = "SOLID FUEL GENERATORS" },
-        style = { font_size = 10, color = C.orange, align = "center" }
-    })
+    UI.add_label(s, "solid_section", UI.px(right_panel_x, body_y, right_panel_w, title_h),
+        "SOLID FUEL GENERATORS", UI.section_title_style(C.orange))
 
     local solid_panel_y = body_y + title_h
-    s:element({
-        id = "solid_panel_bg",
-        type = "panel",
-        rect = { unit = "px", x = right_panel_x - 7, y = solid_panel_y, w = right_panel_w + 16, h = solid_panel_h - 27 },
-        style = { bg = C.panel }
-    })
+    UI.add_panel(s, "solid_panel_bg",
+        UI.px(right_panel_x - 7, solid_panel_y, right_panel_w + 16, solid_panel_h - 27), C.panel)
 
-    local sDisplayActive = solidForceState ~= nil and solidForceState or (solidOnCount > 0)
-    local solidTotal = (solidCount ~= nil and solidCount == solidCount) and solidCount or 0
-    local solidRunning = (solidOnCount ~= nil and solidOnCount == solidOnCount) and solidOnCount or 0
-    local sCountTxt = (solidTotal <= 0) and "No generators detected"
-        or ("DETECTED: " .. solidTotal .. "  RUNNING: " .. solidRunning)
-    handles.overview.solid_count_lbl = s:element({
-        id = "solid_count_lbl",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + 8, y = solid_panel_y + 4, w = right_panel_w - 56, h = 10 },
-        props = { text = sCountTxt },
-        style = { font_size = 8, color = C.text, align = "left" }
-    })
-    handles.overview.solid_status_dot = s:element({
-        id = "solid_status_dot",
-        type = "panel",
-        rect = { unit = "px", x = right_panel_x + right_panel_w - 45, y = solid_panel_y + 6, w = 5, h = 5 },
-        style = { bg = sDisplayActive and C.gen_on or C.gen_off }
-    })
-    handles.overview.solid_status_txt = s:element({
-        id = "solid_status_txt",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + right_panel_w - 37, y = solid_panel_y + 4, w = 30, h = 10 },
-        props = { text = solidCount == 0 and "N/A" or (sDisplayActive and "ON" or "OFF") },
-        style = { font_size = 8, color = sDisplayActive and C.gen_on or C.gen_off, align = "left" }
-    })
+    UI.render_generator_header("solid", right_panel_x, right_panel_w, solid_panel_y,
+        solidCount, solidOnCount, solidPower, U.generator_display_active(solidForceState, solidOnCount))
 
-    s:element({
-        id = "solid_power_lbl",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + 8, y = solid_panel_y + 18, w = 46, h = 10 },
-        props = { text = "Output:" },
-        style = { font_size = 8, color = C.text_dim, align = "left" }
-    })
-    handles.overview.solid_power_val = s:element({
-        id = "solid_power_val",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + 54, y = solid_panel_y + 18, w = right_panel_w - 62, h = 10 },
-        props = { text = fmt_power(solidPower) },
-        style = { font_size = 8, color = C.text_dim, align = "left" }
-    })
-
-    local solidSlot = 0
-    local solidPrefab = selected_prefab(MEM_PREFAB_SOLID)
-    if solidPrefab ~= nil then
-        solidSlot = batch_read_slot(solidPrefab, 0, LST.Quantity, LBM.Sum) or 0
-    end
-    local solidgenPct = math.min(100, (solidSlot / 1000) * 100)
-    handles.overview.solid_debug = s:element({
-        id = "solid_debug",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + 8, y = solid_panel_y + 32, w = right_panel_w - meter_w - 20, h = 10 },
-        props = { text = "Input Quantity: " .. fmt(solidSlot, 0) },
-        style = { font_size = 8, color = C.text_dim, align = "left" }
-    })
-    handles.overview.solid_gas_bar = s:element({
-        id = "solid_gas_bar",
-        type = "progress",
-        rect = { unit = "px", x = meter_x - 15, y = solid_panel_y + 33, w = meter_w + 20, h = 8 },
-        props = { value = solidgenPct, max = "100" },
-        style = { bg = "#a51919", fill = "#00E676" }
-    })
+    local solidSlot, solidgenPct = U.solid_fuel_levels()
+    handles.overview.solid_debug = UI.add_label(s, "solid_debug",
+        UI.px(right_panel_x + 8, solid_panel_y + 32, right_panel_w - meter_w - 20, 10),
+        "Input Quantity: " .. fmt(solidSlot, 0), UI.GEN_DIM_STYLE)
+    handles.overview.solid_gas_bar = UI.add_meter("solid_gas_bar",
+        UI.px(meter_x - 15, solid_panel_y + 33, meter_w + 20, 8), solidgenPct, "#a51919", "#00E676")
 
     local btn_h = 14
     local btn_gap = 4
     local btn_pad = 14
     local btn_w = math.floor((right_panel_w - (btn_pad * 2) - (btn_gap * 2)) / 3)
     local btn_y = solid_panel_y + solid_panel_h - btn_h - 2
-    handles.overview.solid_btn_on = s:element({
-        id = "solid_btn_on",
-        type = "button",
-        rect = { unit = "px", x = right_panel_x + btn_pad, y = btn_y - 30, w = btn_w, h = btn_h },
-        props = { text = "ON" },
-        style = { bg = solidForceState == true and C.green or C.btn_on, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" },
-        on_click = function()
-            solidForceState = true
-            save_force_states()
-            dashboard_render(false)
-        end
-    })
-    handles.overview.solid_btn_off = s:element({
-        id = "solid_btn_off",
-        type = "button",
-        rect = { unit = "px", x = right_panel_x + btn_pad + btn_w + btn_gap, y = btn_y - 30, w = btn_w, h = btn_h },
-        props = { text = "OFF" },
-        style = { bg = solidForceState == false and C.red or C.btn_off, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" },
-        on_click = function()
-            solidForceState = false
-            save_force_states()
-            dashboard_render(false)
-        end
-    })
-    handles.overview.solid_btn_auto = s:element({
-        id = "solid_btn_auto",
-        type = "button",
-        rect = { unit = "px", x = right_panel_x + btn_pad + (btn_w + btn_gap) * 2, y = btn_y - 30, w = btn_w, h = btn_h },
-        props = { text = "AUTO" },
-        style = { bg = solidForceState == nil and C.accent or C.btn_auto, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" },
-        on_click = function()
-            solidForceState = nil
-            save_force_states()
-            dashboard_render(false)
-        end
-    })
+    UI.render_force_buttons("solid", right_panel_x + btn_pad, btn_y - 30, btn_w, btn_h, btn_gap,
+        function() return solidForceState end,
+        function(state) solidForceState = state end)
 
     local gas_section_y = solid_panel_y + solid_panel_h + section_gap - 32
-    s:element({
-        id = "gas_section",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x, y = gas_section_y, w = right_panel_w, h = title_h },
-        props = { text = "GAS FUEL GENERATORS" },
-        style = { font_size = 10, color = C.green, align = "center" }
-    })
+    UI.add_label(s, "gas_section", UI.px(right_panel_x, gas_section_y, right_panel_w, title_h),
+        "GAS FUEL GENERATORS", UI.section_title_style(C.green))
 
     local gas_panel_y = gas_section_y + title_h
-    s:element({
-        id = "gas_panel_bg",
-        type = "panel",
-        rect = { unit = "px", x = right_panel_x - 7, y = gas_panel_y, w = right_panel_w + 16, h = gas_panel_h + 32 },
-        style = { bg = C.panel }
-    })
+    UI.add_panel(s, "gas_panel_bg",
+        UI.px(right_panel_x - 7, gas_panel_y, right_panel_w + 16, gas_panel_h + 32), C.panel)
 
-    local gDisplayActive = gasForceState ~= nil and gasForceState or (gasOnCount > 0)
-    local gCountTxt = gasCount == 0 and "No generators detected"
-        or ("DETECTED: " .. (gasCount or "none") .. "  RUNNING: " .. (gasOnCount or "none"))
-    handles.overview.gas_count_lbl = s:element({
-        id = "gas_count_lbl",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + 8, y = gas_panel_y + 4, w = right_panel_w - 56, h = 10 },
-        props = { text = gCountTxt },
-        style = { font_size = 8, color = C.text, align = "left" }
-    })
-    handles.overview.gas_status_dot = s:element({
-        id = "gas_status_dot",
-        type = "panel",
-        rect = { unit = "px", x = right_panel_x + right_panel_w - 45, y = gas_panel_y + 6, w = 5, h = 5 },
-        style = { bg = gDisplayActive and C.gen_on or C.gen_off }
-    })
-    handles.overview.gas_status_txt = s:element({
-        id = "gas_status_txt",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + right_panel_w - 37, y = gas_panel_y + 4, w = 30, h = 10 },
-        props = { text = gasCount == 0 and "N/A" or (gDisplayActive and "ON" or "OFF") },
-        style = { font_size = 8, color = gDisplayActive and C.gen_on or C.gen_off, align = "left" }
-    })
-
-    s:element({
-        id = "gas_power_lbl",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + 8, y = gas_panel_y + 18, w = 46, h = 10 },
-        props = { text = "Output:" },
-        style = { font_size = 8, color = C.text_dim, align = "left" }
-    })
-    handles.overview.gas_power_val = s:element({
-        id = "gas_power_val",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + 54, y = gas_panel_y + 18, w = right_panel_w - 62, h = 10 },
-        props = { text = fmt_power(gasPower) },
-        style = { font_size = 8, color = C.text_dim, align = "left" }
-    })
+    UI.render_generator_header("gas", right_panel_x, right_panel_w, gas_panel_y,
+        gasCount, gasOnCount, gasPower, U.generator_display_active(gasForceState, gasOnCount))
 
     local gbtn_y = gas_panel_y + 32
-    handles.overview.gas_btn_on = s:element({
-        id = "gas_btn_on",
-        type = "button",
-        rect = { unit = "px", x = right_panel_x + btn_pad, y = gbtn_y + 10, w = btn_w, h = btn_h },
-        props = { text = "ON" },
-        style = { bg = gasForceState == true and C.green or C.btn_on, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" },
-        on_click = function()
-            gasForceState = true
-            save_force_states()
-            dashboard_render(false)
-        end
-    })
+    UI.render_force_buttons("gas", right_panel_x + btn_pad, gbtn_y + 10, btn_w, btn_h, btn_gap,
+        function() return gasForceState end,
+        function(state) gasForceState = state end)
 
     local gas_pressure_y = gas_panel_y + gas_panel_h - btn_h - 2
     local gasCol = pct_color(gasPct)
-    handles.overview.gas_debug = s:element({
-        id = "gas_debug",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + 8, y = gas_pressure_y - 7, w = right_panel_w - meter_w - 20, h = 10 },
-        props = { text = "Pressure: " .. fmt(gasPct, 0) .. " kPa" },
-        style = { font_size = 8, color = gasCol, align = "left" }
-    })
-    handles.overview.gas_bar = s:element({
-        id = "gas_bar",
-        type = "progress",
-        rect = { unit = "px", x = meter_x - 15, y = gas_pressure_y - 6, w = meter_w + 20, h = 8 },
-        props = { value = gasPct, max = "100" },
-        style = { bg = "#00E676", fill = "#a51919" }
-    })
+    handles.overview.gas_debug = UI.add_label(s, "gas_debug",
+        UI.px(right_panel_x + 8, gas_pressure_y - 7, right_panel_w - meter_w - 20, 10),
+        UI.gas_pressure_text(), { font_size = 8, color = gasCol, align = "left" })
+    handles.overview.gas_bar = UI.add_meter("gas_bar",
+        UI.px(meter_x - 15, gas_pressure_y - 6, meter_w + 20, 8), gasPct, "#00E676", "#a51919")
 
     local reg_label_y = gas_pressure_y + 12
     local reg_btn_h = 12
     local reg_btn_gap = 4
     local reg_btn_w = math.floor((right_panel_w - (btn_pad * 2) - (reg_btn_gap * 3)) / 4)
     local reg_btn_y = reg_label_y + 9
-    local regText = presregCount == 0 and "Reg Set: N/A" or ("Reg Set: " .. fmt(presregSetting, 1) .. " kPa")
-    handles.overview.presreg_setting_lbl = s:element({
-        id = "presreg_setting_lbl",
-        type = "label",
-        rect = { unit = "px", x = right_panel_x + 8, y = reg_label_y - 3, w = right_panel_w - 16, h = 9 },
-        props = { text = regText },
-        style = { font_size = 7, color = C.text_dim, align = "center" }
-    })
+    handles.overview.presreg_setting_lbl = UI.add_label(s, "presreg_setting_lbl",
+        UI.px(right_panel_x + 8, reg_label_y - 3, right_panel_w - 16, 9), UI.presreg_setting_text(),
+        { font_size = 7, color = C.text_dim, align = "center" })
 
-    s:element({
-        id = "presreg_btn_p1",
-        type = "button",
-        rect = { unit = "px", x = right_panel_x + btn_pad, y = reg_btn_y, w = reg_btn_w, h = reg_btn_h },
-        props = { text = "+1" },
-        style = { bg = C.btn_auto, text = "#FFFFFF", font_size = 8, gradient = "#0d0b1e", gradient_dir = "vertical" },
-        on_click = function()
-            adjust_presreg_setting(1)
-        end
-    })
-    s:element({
-        id = "presreg_btn_m1",
-        type = "button",
-        rect = { unit = "px", x = right_panel_x + btn_pad + reg_btn_w + reg_btn_gap, y = reg_btn_y, w = reg_btn_w, h = reg_btn_h },
-        props = { text = "-1" },
-        style = { bg = C.btn_auto, text = "#FFFFFF", font_size = 8, gradient = "#0d0b1e", gradient_dir = "vertical" },
-        on_click = function()
-            adjust_presreg_setting(-1)
-        end
-    })
-    s:element({
-        id = "presreg_btn_p01",
-        type = "button",
-        rect = { unit = "px", x = right_panel_x + btn_pad + (reg_btn_w + reg_btn_gap) * 2, y = reg_btn_y, w = reg_btn_w, h = reg_btn_h },
-        props = { text = "+0.1" },
-        style = { bg = C.btn_auto, text = "#FFFFFF", font_size = 8, gradient = "#0d0b1e", gradient_dir = "vertical" },
-        on_click = function()
-            adjust_presreg_setting(0.1)
-        end
-    })
-    s:element({
-        id = "presreg_btn_m01",
-        type = "button",
-        rect = { unit = "px", x = right_panel_x + btn_pad + (reg_btn_w + reg_btn_gap) * 3, y = reg_btn_y, w = reg_btn_w, h = reg_btn_h },
-        props = { text = "-0.1" },
-        style = { bg = C.btn_auto, text = "#FFFFFF", font_size = 8, gradient = "#0d0b1e", gradient_dir = "vertical" },
-        on_click = function()
-            adjust_presreg_setting(-0.1)
-        end
-    })
-    handles.overview.gas_btn_off = s:element({
-        id = "gas_btn_off",
-        type = "button",
-        rect = { unit = "px", x = right_panel_x + btn_pad + btn_w + btn_gap, y = gbtn_y + 10, w = btn_w, h = btn_h },
-        props = { text = "OFF" },
-        style = { bg = gasForceState == false and C.red or C.btn_off, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" },
-        on_click = function()
-            gasForceState = false
-            save_force_states()
-            dashboard_render(false)
-        end
-    })
-    handles.overview.gas_btn_auto = s:element({
-        id = "gas_btn_auto",
-        type = "button",
-        rect = { unit = "px", x = right_panel_x + btn_pad + (btn_w + btn_gap) * 2, y = gbtn_y + 10, w = btn_w, h = btn_h },
-        props = { text = "AUTO" },
-        style = { bg = gasForceState == nil and C.accent or C.btn_auto, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" },
-        on_click = function()
-            gasForceState = nil
-            save_force_states()
-            dashboard_render(false)
-        end
-    })
+    for i, step in ipairs(UI.PRESREG_STEPS) do
+        s:element({
+            id    = step.id,
+            type  = "button",
+            rect  = UI.px(right_panel_x + btn_pad + (reg_btn_w + reg_btn_gap) * (i - 1), reg_btn_y, reg_btn_w, reg_btn_h),
+            props = { text = step.text },
+            style = UI.ctrl_btn_style(C.btn_auto, 8),
+            on_click = function()
+                adjust_presreg_setting(step.delta)
+            end
+        })
+    end
 
-    s:element({
-        id = "chart_lbl",
-        type = "label",
-        rect = { unit = "px", x = 5, y = top_bottom + history_gap, w = W - 10, h = history_title_h },
-        props = { text = "GENERATION HISTORY" },
-        style = { font_size = 10, color = C.text, align = "center" }
-    })
+    UI.add_label(s, "chart_lbl", UI.px(5, top_bottom + history_gap, W - 10, history_title_h),
+        "GENERATION HISTORY", UI.section_title_style(C.text))
     handles.overview.power_chart = s:element({
         id = "power_chart",
         type = "linechart",
-        rect = { unit = "px", x = 5, y = top_bottom + history_gap + history_title_h, w = W - 10, h = history_h },
-        props = {
-            series        = { windHistory, solarHistory, solidHistory, gasHistory, cableHistory },
-            series_colors = { C.blue, C.yellow, C.orange, C.green, C.red },
-            series_labels = { "Wind %", "Solar %", "Gen kW", "Gas kW", "Grid kW usage" },
-            min = 0,
-            max = historyChartMax,
-        },
+        rect = UI.px(5, top_bottom + history_gap + history_title_h, W - 10, history_h),
+        props = UI.power_chart_props(),
         style = {
             bg          = C.panel,
             show_grid   = "true",
@@ -1527,202 +1373,95 @@ end
 local function update_overview_dynamic()
     if next(handles.overview) == nil then return end
 
-    local windPct = windCount > 0 and math.min(100, (windPower / windMaxpower) * 100) or 0
-    if handles.overview.wind_count ~= nil then
-        handles.overview.wind_count:set_props({ text = "Turbines: " .. windCount })
-    end
-    if handles.overview.wind_generation ~= nil then
-        handles.overview.wind_generation:set_props({ text = "Generation: " .. fmt_power(windPower) .. " / " .. fmt_power(windMaxpower) })
-    end
-    if handles.overview.wind_pct ~= nil then
-        handles.overview.wind_pct:set_props({ text = "Utilization: " .. fmt(windPct, 1) .. "%" })
-        handles.overview.wind_pct:set_style({ font_size = 9, color = pct_color(windPct), align = "left" })
-    end
+    local h = handles.overview
 
-    if handles.overview.solar_count ~= nil then
-        handles.overview.solar_count:set_props({ text = "Panels: " .. solarCount })
-    end
-    if handles.overview.solar_tracker_status ~= nil then
-        handles.overview.solar_tracker_status:set_props({ text = mk1_Enabled and "TRACK ON" or "TRACK OFF" })
-        handles.overview.solar_tracker_status:set_style({ font_size = 7, color = mk1_Enabled and C.green or C.red, align = "right" })
-    end
-    if handles.overview.solar_generation ~= nil then
-        handles.overview.solar_generation:set_props({ text = "Generation: " .. fmt_power(solarCharge) .. " / " .. fmt_power(solarMaxCharge) })
-    end
-    if handles.overview.solar_pct ~= nil then
-        handles.overview.solar_pct:set_props({ text = "Utilization: " .. fmt(solarPct, 1) .. "%" })
-        handles.overview.solar_pct:set_style({ font_size = 9, color = pct_color(solarPct), align = "left" })
-    end
+    UI.update_source_panel("wind", "Turbines: " .. windCount,
+        "Generation: " .. fmt_power(windPower) .. " / " .. fmt_power(windMaxpower), U.wind_pct())
 
-    if handles.overview.bat_pct ~= nil then
-        handles.overview.bat_pct:set_props({ text = fmt(batPct, 1) .. "%" })
-        handles.overview.bat_pct:set_style({ font_size = 16, color = pct_color(batPct), align = "center" })
-    end
-    if handles.overview.bat_energy ~= nil then
-        handles.overview.bat_energy:set_props({ text = fmt_energy(batCharge) .. " / " .. fmt_energy(batMax) })
-    end
-    if handles.overview.bat_progress ~= nil then
-        handles.overview.bat_progress:set_props({ value = batPct, max = "100" })
-        handles.overview.bat_progress:set_style({ bg = "#1A2540", fill = pct_color(batPct) })
-    end
-    if handles.overview.bat_sparkline ~= nil then
-        handles.overview.bat_sparkline:set_props({ series = { batHistory }, series_colors = { pct_color(batPct) }, min = 0, max = 100 })
-    end
+    UI.update_source_panel("solar", "Panels: " .. solarCount,
+        "Generation: " .. fmt_power(solarCharge) .. " / " .. fmt_power(solarMaxCharge), solarPct)
+    UI.set_handle(h.solar_tracker_status, { text = UI.tracker_status_text() }, UI.tracker_status_style())
 
-    local sDisplayActive = solidForceState ~= nil and solidForceState or (solidOnCount > 0)
-    local solidTotal = (solidCount ~= nil and solidCount == solidCount) and solidCount or 0
-    local solidRunning = (solidOnCount ~= nil and solidOnCount == solidOnCount) and solidOnCount or 0
-    local sCountTxt = (solidTotal <= 0) and "No generators detected" or ("DETECTED: " .. solidTotal .. "  RUNNING: " .. solidRunning)
-    local solidPrefab = selected_prefab(MEM_PREFAB_SOLID)
-    local solidSlot = 0
-    if solidPrefab ~= nil then
-        solidSlot = batch_read_slot(solidPrefab, 0, LST.Quantity, LBM.Sum) or 0
-    end
-    local solidgenPct = math.min(100, (solidSlot / 1000) * 100)
+    UI.set_handle(h.bat_pct, { text = fmt(batPct, 1) .. "%" }, UI.bat_pct_style())
+    UI.set_handle(h.bat_energy, { text = UI.bat_energy_text() })
+    UI.set_handle(h.bat_progress, { value = batPct, max = "100" }, UI.bat_progress_style())
+    UI.set_handle(h.bat_sparkline, UI.bat_sparkline_props())
 
-    if handles.overview.solid_count_lbl ~= nil then
-        handles.overview.solid_count_lbl:set_props({ text = sCountTxt })
-    end
-    if handles.overview.solid_status_dot ~= nil then
-        handles.overview.solid_status_dot:set_style({ bg = sDisplayActive and C.gen_on or C.gen_off })
-    end
-    if handles.overview.solid_status_txt ~= nil then
-        handles.overview.solid_status_txt:set_props({ text = solidCount == 0 and "N/A" or (sDisplayActive and "ON" or "OFF") })
-        handles.overview.solid_status_txt:set_style({ font_size = 8, color = sDisplayActive and C.gen_on or C.gen_off, align = "left" })
-    end
-    if handles.overview.solid_power_val ~= nil then
-        handles.overview.solid_power_val:set_props({ text = fmt_power(solidPower) })
-    end
-    if handles.overview.solid_debug ~= nil then
-        handles.overview.solid_debug:set_props({ text = "Input Quantity: " .. fmt(solidSlot, 0) })
-    end
-    if handles.overview.solid_gas_bar ~= nil then
-        handles.overview.solid_gas_bar:set_props({ value = solidgenPct, max = "100" })
-    end
-    if handles.overview.solid_btn_on ~= nil then
-        handles.overview.solid_btn_on:set_style({ bg = solidForceState == true and C.green or C.btn_on, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" })
-    end
-    if handles.overview.solid_btn_off ~= nil then
-        handles.overview.solid_btn_off:set_style({ bg = solidForceState == false and C.red or C.btn_off, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" })
-    end
-    if handles.overview.solid_btn_auto ~= nil then
-        handles.overview.solid_btn_auto:set_style({ bg = solidForceState == nil and C.accent or C.btn_auto, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" })
-    end
+    local solidSlot, solidgenPct = U.solid_fuel_levels()
+    UI.update_generator_header("solid", solidCount, solidOnCount, solidPower,
+        U.generator_display_active(solidForceState, solidOnCount))
+    UI.set_handle(h.solid_debug, { text = "Input Quantity: " .. fmt(solidSlot, 0) })
+    UI.set_handle(h.solid_gas_bar, { value = solidgenPct, max = "100" })
+    UI.update_force_buttons("solid", solidForceState)
 
-    local gDisplayActive = gasForceState ~= nil and gasForceState or (gasOnCount > 0)
-    local gCountTxt = gasCount == 0 and "No generators detected" or ("DETECTED: " .. (gasCount or "none") .. "  RUNNING: " .. (gasOnCount or "none"))
-    local gasCol = pct_color(gasPct)
-    local regText = presregCount == 0 and "Reg Set: N/A" or ("Reg Set: " .. fmt(presregSetting, 1) .. " kPa")
+    UI.update_generator_header("gas", gasCount, gasOnCount, gasPower,
+        U.generator_display_active(gasForceState, gasOnCount))
+    UI.set_handle(h.gas_debug, { text = UI.gas_pressure_text() },
+        { font_size = 8, color = pct_color(gasPct), align = "left" })
+    UI.set_handle(h.gas_bar, { value = gasPct, max = "100" })
+    UI.set_handle(h.presreg_setting_lbl, { text = UI.presreg_setting_text() })
+    UI.update_force_buttons("gas", gasForceState)
 
-    if handles.overview.gas_count_lbl ~= nil then
-        handles.overview.gas_count_lbl:set_props({ text = gCountTxt })
-    end
-    if handles.overview.gas_status_dot ~= nil then
-        handles.overview.gas_status_dot:set_style({ bg = gDisplayActive and C.gen_on or C.gen_off })
-    end
-    if handles.overview.gas_status_txt ~= nil then
-        handles.overview.gas_status_txt:set_props({ text = gasCount == 0 and "N/A" or (gDisplayActive and "ON" or "OFF") })
-        handles.overview.gas_status_txt:set_style({ font_size = 8, color = gDisplayActive and C.gen_on or C.gen_off, align = "left" })
-    end
-    if handles.overview.gas_power_val ~= nil then
-        handles.overview.gas_power_val:set_props({ text = fmt_power(gasPower) })
-    end
-    if handles.overview.gas_debug ~= nil then
-        handles.overview.gas_debug:set_props({ text = "Pressure: " .. fmt(gasPct, 0) .. " kPa" })
-        handles.overview.gas_debug:set_style({ font_size = 8, color = gasCol, align = "left" })
-    end
-    if handles.overview.gas_bar ~= nil then
-        handles.overview.gas_bar:set_props({ value = gasPct, max = "100" })
-    end
-    if handles.overview.presreg_setting_lbl ~= nil then
-        handles.overview.presreg_setting_lbl:set_props({ text = regText })
-    end
-    if handles.overview.gas_btn_on ~= nil then
-        handles.overview.gas_btn_on:set_style({ bg = gasForceState == true and C.green or C.btn_on, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" })
-    end
-    if handles.overview.gas_btn_off ~= nil then
-        handles.overview.gas_btn_off:set_style({ bg = gasForceState == false and C.red or C.btn_off, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" })
-    end
-    if handles.overview.gas_btn_auto ~= nil then
-        handles.overview.gas_btn_auto:set_style({ bg = gasForceState == nil and C.accent or C.btn_auto, text = "#FFFFFF", font_size = 9, gradient = "#0d0b1e", gradient_dir = "vertical" })
-    end
-    if handles.overview.power_chart ~= nil then
-        handles.overview.power_chart:set_props({
-            series = { windHistory, solarHistory, solidHistory, gasHistory, cableHistory },
-            series_colors = { C.blue, C.yellow, C.orange, C.green, C.red },
-            series_labels = { "Wind %", "Solar %", "Gen kW", "Gas kW", "Grid kW usage" },
-            min = 0,
-            max = historyChartMax,
-        })
-    end
+    UI.set_handle(h.power_chart, UI.power_chart_props())
 end
 
 -- ==================== SETTINGS VIEW ====================
 
+UI.SETTINGS_SUBTABS = {
+    { id = "stab_devices", text = "DEVICES",       key = "devices" },
+    { id = "stab_power",   text = "POWER & AUTO",  key = "power" },
+    { id = "stab_solar",   text = "SOLAR TRACKER", key = "solar" },
+}
+
+-- Label + numeric text input rows behave identically across the settings subtabs:
+-- clamp to the row's range, store in the setting and in persistent memory. Rows with
+-- a fallback substitute it for non-numeric input; the others keep their current value.
+function UI.render_setting_rows(rows, cfg)
+    local lbl_suffix = cfg.lbl_suffix or "_lbl"
+    local lbl_dy     = cfg.lbl_dy or 2
+    local lbl_h      = cfg.lbl_h or 16
+    for i, row in ipairs(rows) do
+        local ry = cfg.first_y + (i - 1) * (cfg.row_h + cfg.row_gap)
+        UI.add_label(s, row.id .. lbl_suffix,
+            UI.px(cfg.lbl_x, ry + lbl_dy, cfg.inp_x - cfg.lbl_x - 4, lbl_h), row.label, UI.SETTINGS_LABEL_STYLE)
+        s:element({
+            id    = row.id .. "_input",
+            type  = "textinput",
+            rect  = UI.px(cfg.inp_x, ry, cfg.inp_w, cfg.row_h),
+            props = { value = row.inp(), placeholder = row.placeholder or tostring(row.get()) },
+            on_change = function(new_value)
+                local num = tonumber(new_value) or row.fallback
+                if num == nil then return end
+                num = U.clamp(num, row.min_v or 0, row.max_v or 100)
+                row.set(num)
+                write(row.mem, num)
+                dashboard_render()
+            end
+        })
+    end
+end
+
 local function render_settings()
     local content_y = 60
 
-    s:element({
-        id = "settings_bg",
-        type = "panel",
-        rect = { unit = "px", x = 8, y = content_y, w = W - 16, h = H - content_y - 22 },
-        style = { bg = "#0A0A15" }
-    })
+    UI.add_panel(s, "settings_bg", UI.px(8, content_y, W - 16, H - content_y - 22), "#0A0A15")
 
     local stab_w = math.floor((W - 16) / 3)
     local stab_h = 20
     local stab_y = content_y + 4
-    s:element({
-        id = "stab_devices",
-        type = "button",
-        rect = { unit = "px", x = 8, y = stab_y, w = stab_w - 2, h = stab_h },
-        props = { text = "DEVICES" },
-        style = {
-            bg           = settings_subtab == "devices" and "#6844aa" or "#1c1c2e",
-            text         = "#FFFFFF",
-            font_size    = 10,
-            gradient     = settings_subtab == "devices" and "#3b1f88" or "#111120",
-            gradient_dir = "vertical"
-        },
-        on_click = function()
-            settings_subtab = "devices"
-            dashboard_render()
-        end
-    })
-    s:element({
-        id = "stab_power",
-        type = "button",
-        rect = { unit = "px", x = 8 + (stab_w + 2), y = stab_y, w = stab_w - 2, h = stab_h },
-        props = { text = "POWER & AUTO" },
-        style = {
-            bg           = settings_subtab == "power" and "#6844aa" or "#1c1c2e",
-            text         = "#FFFFFF",
-            font_size    = 10,
-            gradient     = settings_subtab == "power" and "#3b1f88" or "#111120",
-            gradient_dir = "vertical"
-        },
-        on_click = function()
-            settings_subtab = "power"
-            dashboard_render()
-        end
-    })
-    s:element({
-        id = "stab_solar",
-        type = "button",
-        rect = { unit = "px", x = 8 + (stab_w + 2) * 2, y = stab_y, w = stab_w - 2, h = stab_h },
-        props = { text = "SOLAR TRACKER" },
-        style = {
-            bg           = settings_subtab == "solar" and "#6844aa" or "#1c1c2e",
-            text         = "#FFFFFF",
-            font_size    = 10,
-            gradient     = settings_subtab == "solar" and "#3b1f88" or "#111120",
-            gradient_dir = "vertical"
-        },
-        on_click = function()
-            settings_subtab = "solar"
-            dashboard_render()
-        end
-    })
+    for i, tab in ipairs(UI.SETTINGS_SUBTABS) do
+        s:element({
+            id    = tab.id,
+            type  = "button",
+            rect  = UI.px(8 + (stab_w + 2) * (i - 1), stab_y, stab_w - 2, stab_h),
+            props = { text = tab.text },
+            style = UI.subtab_style(settings_subtab == tab.key),
+            on_click = function()
+                settings_subtab = tab.key
+                dashboard_render()
+            end
+        })
+    end
 
     local tab_content_y = stab_y + stab_h + 4
 
@@ -1732,13 +1471,9 @@ local function render_settings()
     local row_h   = 26
 
     if settings_subtab == "devices" then
-        s:element({
-            id = "settings_hint",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = tab_content_y + 2, w = W - 36, h = 12 },
-            props = { text = "Select a device for each type. Leave on 'Select' to read all matching devices." },
-            style = { font_size = 8, color = C.text_dim, align = "left" }
-        })
+        UI.add_label(s, "settings_hint", UI.px(lbl_x, tab_content_y + 2, W - 36, 12),
+            "Select a device for each type. Leave on 'Select' to read all matching devices.",
+            { font_size = 8, color = C.text_dim, align = "left" })
 
         local base_y = tab_content_y + 16
         local dd_x   = 140
@@ -1751,17 +1486,11 @@ local function render_settings()
             end
             local cache_entry = cached_piac_dropdowns[def.key] or { opts = { "Select" }, candidates = {}, selected = 0 }
             settings_dropdown_selected[def.key] = cache_entry.selected
-            s:element({
-                id = def.id .. "_label",
-                type = "label",
-                rect = { unit = "px", x = lbl_x, y = y + 3, w = 118, h = 20 },
-                props = { text = def.label },
-                style = { font_size = 9, color = "#94A3B8", align = "left" }
-            })
+            UI.add_label(s, def.id .. "_label", UI.px(lbl_x, y + 3, 118, 20), def.label, UI.SETTINGS_LABEL_STYLE)
             s:element({
                 id = def.id .. "_dropdown",
                 type = "select",
-                rect = { unit = "px", x = dd_x, y = y, w = dd_w, h = 22 },
+                rect = UI.px(dd_x, y, dd_w, 22),
                 props = {
                     options  = table.concat(cache_entry.opts, "|"),
                     selected = settings_dropdown_selected[def.key],
@@ -1787,28 +1516,20 @@ local function render_settings()
             })
         end
 
-        s:element({
-            id = "settings_note",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = base_y + #piac_dropdown_defs * row_h + 6, w = W - 36, h = 20 },
-            props = { text = "NOTE: No selection = no read/write for that system. Named devices require prefab + name." },
-            style = { font_size = 7, color = C.text_muted, align = "left" }
-        })
+        local rows_bottom = base_y + #piac_dropdown_defs * row_h
+        UI.add_label(s, "settings_note", UI.px(lbl_x, rows_bottom + 6, W - 36, 20),
+            "NOTE: No selection = no read/write for that system. Named devices require prefab + name.",
+            UI.SETTINGS_HINT_STYLE)
 
-        s:element({
-            id = "refresh_ticks_label",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = base_y + #piac_dropdown_defs * row_h + 30, w = inp_x - lbl_x - 4, h = 20 },
-            props = { text = "Refresh Ticks (1-120):" },
-            style = { font_size = 9, color = "#94A3B8", align = "left" }
-        })
+        UI.add_label(s, "refresh_ticks_label", UI.px(lbl_x, rows_bottom + 30, inp_x - lbl_x - 4, 20),
+            "Refresh Ticks (1-120):", UI.SETTINGS_LABEL_STYLE)
         s:element({
             id = "refresh_ticks_input",
             type = "textinput",
-            rect = { unit = "px", x = inp_x, y = base_y + #piac_dropdown_defs * row_h + 30, w = 60, h = 20 },
+            rect = UI.px(inp_x, rows_bottom + 30, 60, 20),
             props = { value = tostring(LIVE_REFRESH_TICKS), placeholder = "6" },
             on_change = function(new_value)
-                local n = math.max(1, math.min(120, tonumber(new_value) or LIVE_REFRESH_TICKS))
+                local n = U.clamp(tonumber(new_value) or LIVE_REFRESH_TICKS, 1, 120)
                 LIVE_REFRESH_TICKS = n
                 write(MEM_REFRESH_TICKS, n)
             end
@@ -1817,74 +1538,29 @@ local function render_settings()
     elseif settings_subtab == "power" then
         local cy = tab_content_y
 
-        s:element({
-            id = "pwr_title",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = cy, w = W - 36, h = 14 },
-            props = { text = "Power Settings" },
-            style = { font_size = 10, color = C.accent, align = "left" }
-        })
-        s:element({
-            id = "wind_max_power_label",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = cy + 16, w = inp_x - lbl_x - 4, h = 20 },
-            props = { text = "Max Watts per Turbine:" },
-            style = { font_size = 9, color = "#94A3B8", align = "left" }
-        })
-        s:element({
-            id = "wind_max_power_input",
-            type = "textinput",
-            rect = { unit = "px", x = inp_x, y = cy + 16, w = inp_w, h = 20 },
-            props = { value = settings_wind_max_power_input, placeholder = "5000" },
-            on_change = function(newVal)
-                local numVal = tonumber(newVal) or 5000
-                if numVal < 100 then numVal = 100 end
-                if numVal > 100000 then numVal = 100000 end
-                windMaxPowerPerTurbine = numVal
-                settings_wind_max_power_input = tostring(numVal)
-                write(MEM_WIND_MAX_POWER, numVal)
-                dashboard_render()
-            end
-        })
+        UI.add_label(s, "pwr_title", UI.px(lbl_x, cy, W - 36, 14), "Power Settings", UI.SETTINGS_TITLE_STYLE)
 
-        s:element({
-            id = "history_max_label",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = cy + 40, w = inp_x - lbl_x - 4, h = 20 },
-            props = { text = "History Chart Max kW:" },
-            style = { font_size = 9, color = "#94A3B8", align = "left" }
-        })
-        s:element({
-            id = "history_max_input",
-            type = "textinput",
-            rect = { unit = "px", x = inp_x, y = cy + 40, w = inp_w, h = 20 },
-            props = { value = settings_history_max_input, placeholder = "100" },
-            on_change = function(newVal)
-                local numVal = tonumber(newVal) or 100
-                if numVal < 10 then numVal = 10 end
-                if numVal > 1000 then numVal = 1000 end
-                historyChartMax = numVal
-                settings_history_max_input = tostring(numVal)
-                write(MEM_HISTORY_MAX, numVal)
-                dashboard_render()
-            end
+        local power_rows = {
+            { id = "wind_max_power", label = "Max Watts per Turbine:", mem = MEM_WIND_MAX_POWER, min_v = 100, max_v = 100000, fallback = 5000, placeholder = "5000",
+              get = function() return windMaxPowerPerTurbine end,
+              inp = function() return settings_wind_max_power_input end,
+              set = function(v) windMaxPowerPerTurbine = v; settings_wind_max_power_input = tostring(v) end },
+            { id = "history_max", label = "History Chart Max kW:", mem = MEM_HISTORY_MAX, min_v = 10, max_v = 1000, fallback = 100, placeholder = "100",
+              get = function() return historyChartMax end,
+              inp = function() return settings_history_max_input end,
+              set = function(v) historyChartMax = v; settings_history_max_input = tostring(v) end },
+        }
+        UI.render_setting_rows(power_rows, {
+            lbl_x = lbl_x, inp_x = inp_x, inp_w = inp_w, row_h = 20, first_y = cy + 16, row_gap = 4,
+            lbl_suffix = "_label", lbl_dy = 0, lbl_h = 20,
         })
 
         local auto_title_y = cy + 68
-        s:element({
-            id = "auto_title",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = auto_title_y, w = W - 36, h = 14 },
-            props = { text = "Auto Generator Thresholds" },
-            style = { font_size = 10, color = C.accent, align = "left" }
-        })
-        s:element({
-            id = "auto_hint",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = auto_title_y + 16, w = W - 36, h = 10 },
-            props = { text = "ON when (wind<A% OR solar<B%) AND battery<C%   |   OFF when (wind>D% OR solar>D%) AND battery>E%" },
-            style = { font_size = 7, color = C.text_muted, align = "left" }
-        })
+        UI.add_label(s, "auto_title", UI.px(lbl_x, auto_title_y, W - 36, 14),
+            "Auto Generator Thresholds", UI.SETTINGS_TITLE_STYLE)
+        UI.add_label(s, "auto_hint", UI.px(lbl_x, auto_title_y + 16, W - 36, 10),
+            "ON when (wind<A% OR solar<B%) AND battery<C%   |   OFF when (wind>D% OR solar>D%) AND battery>E%",
+            UI.SETTINGS_HINT_STYLE)
 
         local auto_rows = {
             { id = "auto_on_wind",  label = "A  –  Turn ON when wind < (%)",        mem = MEM_AUTO_ON_WIND,  get = function() return auto_on_wind_pct  end, inp = function() return settings_auto_on_wind_input  end, set = function(v) auto_on_wind_pct  = v; settings_auto_on_wind_input  = tostring(v) end },
@@ -1893,125 +1569,60 @@ local function render_settings()
             { id = "auto_off_ren",  label = "D  –  Turn OFF when renewables > (%)", mem = MEM_AUTO_OFF_REN,  get = function() return auto_off_ren_pct  end, inp = function() return settings_auto_off_ren_input  end, set = function(v) auto_off_ren_pct  = v; settings_auto_off_ren_input  = tostring(v) end },
             { id = "auto_off_bat",  label = "E  –  Turn OFF when battery > (%)",    mem = MEM_AUTO_OFF_BAT,  get = function() return auto_off_bat_pct  end, inp = function() return settings_auto_off_bat_input  end, set = function(v) auto_off_bat_pct  = v; settings_auto_off_bat_input  = tostring(v) end },
         }
-        local ar_gap = 4
-        local ar_h   = 20
-        for i, row in ipairs(auto_rows) do
-            local ry = auto_title_y + 28 + (i - 1) * (ar_h + ar_gap)
-            s:element({
-                id = row.id .. "_lbl",
-                type = "label",
-                rect = { unit = "px", x = lbl_x, y = ry + 2, w = inp_x - lbl_x - 4, h = 16 },
-                props = { text = row.label },
-                style = { font_size = 9, color = "#94A3B8", align = "left" }
-            })
-            s:element({
-                id = row.id .. "_input",
-                type = "textinput",
-                rect = { unit = "px", x = inp_x, y = ry, w = inp_w, h = ar_h },
-                props = { value = row.inp(), placeholder = tostring(row.get()) },
-                on_change = function(newVal)
-                    local numVal = tonumber(newVal)
-                    if numVal == nil then return end
-                    if numVal < 0 then numVal = 0 end
-                    if numVal > 100 then numVal = 100 end
-                    row.set(numVal)
-                    write(row.mem, numVal)
-                    dashboard_render()
-                end
-            })
-        end
+        UI.render_setting_rows(auto_rows, {
+            lbl_x = lbl_x, inp_x = inp_x, inp_w = inp_w, row_h = 20, first_y = auto_title_y + 28, row_gap = 4,
+        })
 
     else
         local cy = tab_content_y
         local mk1_btn_y = cy
         local mk1_status_col = mk1_Enabled and C.green or C.red
 
-        s:element({
-            id = "mk1_title",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = cy + 18, w = W - 36, h = 14 },
-            props = { text = "Solar Tracker MK1 Config" },
-            style = { font_size = 10, color = C.yellow, align = "left" }
-        })
+        UI.add_label(s, "mk1_title", UI.px(lbl_x, cy + 18, W - 36, 14),
+            "Solar Tracker MK1 Config", { font_size = 10, color = C.yellow, align = "left" })
 
-        s:element({
-            id = "mk1_state_dot",
-            type = "panel",
-            rect = { unit = "px", x = lbl_x + 102, y = mk1_btn_y + 4, w = 7, h = 7 },
-            style = { bg = mk1_status_col }
-        })
-        s:element({
-            id = "mk1_state_lbl",
-            type = "label",
-            rect = { unit = "px", x = lbl_x + 112, y = mk1_btn_y + 1, w = 70, h = 12 },
-            props = { text = mk1_Enabled and "ACTIVE" or "OFF" },
-            style = { font_size = 8, color = mk1_status_col, align = "left" }
-        })
-        s:element({
-            id = "mk1_enable_on",
-            type = "button",
-            rect = { unit = "px", x = lbl_x, y = mk1_btn_y, w = 42, h = 14 },
-            props = { text = "ON" },
-            style = {
-                bg = mk1_Enabled and C.green or C.btn_on,
-                text = "#FFFFFF",
-                font_size = 8,
-                gradient = mk1_Enabled and "#0f4a26" or "#0d0b1e",
-                gradient_dir = "vertical"
-            },
-            on_click = function()
-                mk1_Enabled = true
-                write(MEM_MK1_ENABLED, 1)
-                dashboard_render()
-            end
-        })
-        s:element({
-            id = "mk1_enable_off",
-            type = "button",
-            rect = { unit = "px", x = lbl_x + 46, y = mk1_btn_y, w = 42, h = 14 },
-            props = { text = "OFF" },
-            style = {
-                bg = (not mk1_Enabled) and C.red or C.btn_off,
-                text = "#FFFFFF",
-                font_size = 8,
-                gradient = (not mk1_Enabled) and "#471313" or "#0d0b1e",
-                gradient_dir = "vertical"
-            },
-            on_click = function()
-                mk1_Enabled = false
-                write(MEM_MK1_ENABLED, 0)
-                dashboard_render()
-            end
-        })
+        UI.add_panel(s, "mk1_state_dot", UI.px(lbl_x + 102, mk1_btn_y + 4, 7, 7), mk1_status_col)
+        UI.add_label(s, "mk1_state_lbl", UI.px(lbl_x + 112, mk1_btn_y + 1, 70, 12),
+            mk1_Enabled and "ACTIVE" or "OFF", { font_size = 8, color = mk1_status_col, align = "left" })
 
-        s:element({
-            id = "mk1_hint",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = cy + 30, w = W - 36, h = 10 },
-            props = { text = "pMode: 0=Track  1=Park  2=Face port  |  Panel port: 0=N 1=E 2=S 3=W  |  Sensor port: 0=E 1=N 2=W 3=S" },
-            style = { font_size = 7, color = C.text_muted, align = "left" }
-        })
-        s:element({
-            id = "mk1_solar_note",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = cy + 40, w = W - 36, h = 10 },
-            props = { text = "Uses selected Solar Panels + Daylight Sensor from Devices tab. No selection = tracker does nothing." },
-            style = { font_size = 7, color = C.text_muted, align = "left" }
-        })
-        s:element({
-            id = "mk1_low_output_help",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = cy + 50, w = W - 36, h = 10 },
-            props = { text = "LowOutPut: 0-100, parks at dusk. Higher = park earlier, 0 = always track." },
-            style = { font_size = 7, color = C.text_muted, align = "left" }
-        })
-        s:element({
-            id = "mk1_low_sun_help",
-            type = "label",
-            rect = { unit = "px", x = lbl_x, y = cy + 60, w = W - 36, h = 10 },
-            props = { text = "LowSunAngle: low-sun threshold (deg); higher = lower sun." },
-            style = { font_size = 7, color = C.text_muted, align = "left" }
-        })
+        local mk1_toggles = {
+            { id = "mk1_enable_on",  text = "ON",  x = lbl_x,      on = true,
+              bg = mk1_Enabled and C.green or C.btn_on,
+              gradient = mk1_Enabled and "#0f4a26" or "#0d0b1e" },
+            { id = "mk1_enable_off", text = "OFF", x = lbl_x + 46, on = false,
+              bg = (not mk1_Enabled) and C.red or C.btn_off,
+              gradient = (not mk1_Enabled) and "#471313" or "#0d0b1e" },
+        }
+        for _, toggle in ipairs(mk1_toggles) do
+            s:element({
+                id    = toggle.id,
+                type  = "button",
+                rect  = UI.px(toggle.x, mk1_btn_y, 42, 14),
+                props = { text = toggle.text },
+                style = {
+                    bg           = toggle.bg,
+                    text         = "#FFFFFF",
+                    font_size    = 8,
+                    gradient     = toggle.gradient,
+                    gradient_dir = "vertical"
+                },
+                on_click = function()
+                    mk1_Enabled = toggle.on
+                    write(MEM_MK1_ENABLED, toggle.on and 1 or 0)
+                    dashboard_render()
+                end
+            })
+        end
+
+        local mk1_hints = {
+            { id = "mk1_hint", text = "pMode: 0=Track  1=Park  2=Face port  |  Panel port: 0=N 1=E 2=S 3=W  |  Sensor port: 0=E 1=N 2=W 3=S" },
+            { id = "mk1_solar_note", text = "Uses selected Solar Panels + Daylight Sensor from Devices tab. No selection = tracker does nothing." },
+            { id = "mk1_low_output_help", text = "LowOutPut: 0-100, parks at dusk. Higher = park earlier, 0 = always track." },
+            { id = "mk1_low_sun_help", text = "LowSunAngle: low-sun threshold (deg); higher = lower sun." },
+        }
+        for i, hint in ipairs(mk1_hints) do
+            UI.add_label(s, hint.id, UI.px(lbl_x, cy + 30 + (i - 1) * 10, W - 36, 10), hint.text, UI.SETTINGS_HINT_STYLE)
+        end
 
         local mk1_rows = {
             { id = "mk1_panel_port",  label = "Panel Port Pos (0=N,1=E,2=S,3=W):",    mem = MEM_MK1_PANEL_PORT,  min_v = 0, max_v = 3,   get = function() return mk1_PanelPortPos  end, inp = function() return settings_mk1_panel_port_input  end, set = function(v) mk1_PanelPortPos  = v; settings_mk1_panel_port_input  = tostring(v) end },
@@ -2020,33 +1631,9 @@ local function render_settings()
             { id = "mk1_low_output",  label = "Low Output Threshold % (0-100):",      mem = MEM_MK1_LOW_OUTPUT,  min_v = 0, max_v = 100, get = function() return mk1_LowOutPut     end, inp = function() return settings_mk1_low_output_input  end, set = function(v) mk1_LowOutPut     = v; settings_mk1_low_output_input  = tostring(v) end },
             { id = "mk1_low_sun",     label = "Low Sun Angle threshold (0-90):",      mem = MEM_MK1_LOW_SUN,     min_v = 0, max_v = 90,  get = function() return mk1_LowSunAngle   end, inp = function() return settings_mk1_low_sun_input     end, set = function(v) mk1_LowSunAngle   = v; settings_mk1_low_sun_input     = tostring(v) end },
         }
-        local mr_gap = 4
-        local mr_h   = 20
-        for i, row in ipairs(mk1_rows) do
-            local ry = cy + 74 + (i - 1) * (mr_h + mr_gap)
-            s:element({
-                id = row.id .. "_lbl",
-                type = "label",
-                rect = { unit = "px", x = lbl_x, y = ry + 2, w = inp_x - lbl_x - 4, h = 16 },
-                props = { text = row.label },
-                style = { font_size = 9, color = "#94A3B8", align = "left" }
-            })
-            s:element({
-                id = row.id .. "_input",
-                type = "textinput",
-                rect = { unit = "px", x = inp_x, y = ry, w = inp_w, h = mr_h },
-                props = { value = row.inp(), placeholder = tostring(row.get()) },
-                on_change = function(newVal)
-                    local numVal = tonumber(newVal)
-                    if numVal == nil then return end
-                    if numVal < row.min_v then numVal = row.min_v end
-                    if numVal > row.max_v then numVal = row.max_v end
-                    row.set(numVal)
-                    write(row.mem, numVal)
-                    dashboard_render()
-                end
-            })
-        end
+        UI.render_setting_rows(mk1_rows, {
+            lbl_x = lbl_x, inp_x = inp_x, inp_w = inp_w, row_h = 20, first_y = cy + 74, row_gap = 4,
+        })
     end
 end
 
